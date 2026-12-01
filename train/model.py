@@ -240,6 +240,30 @@ class DeepSeekOCR(nn.Module):
         self.add_lora(r=r, alpha=alpha, dropout=dropout, **kwargs)
         return {k: head.get(k) for k in ("step", "extra")}
 
+    def load_adapter(self, checkpoint: str | os.PathLike, token: str | None = None, r: int = 16, alpha: int = 32,
+                     target_modules: str | list[str] | None = None) -> dict[str, Any]:
+        """Rebuild the model a checkpoint was saved from, for evaluation: every adapter it sits on (`lineage`) is
+        merged into the base, then its own adapter is attached and loaded. `r`, `alpha` and `target_modules` are used
+        only for checkpoints that do not record their LoRA shape. Call on a freshly built model."""
+        from .hub import resolve_resume
+        if self.lora_enabled:
+            raise RuntimeError("load_adapter must come before add_lora: it attaches the adapters itself")
+        path = resolve_resume(str(checkpoint), token)
+        head = torch.load(path, map_location="cpu", weights_only=False)
+        chain = list(head.get("lineage") or [])
+        if chain and self.quantization is not None:
+            raise RuntimeError("cannot merge an earlier adapter into a quantized base")
+        for entry in chain:
+            self._merge_checkpoint(entry, token)
+        if head.get("lora"):
+            stored = head.get("lora_config") or {}
+            targets = stored.get("target_modules") or target_modules
+            kwargs = {} if targets is None else {"target_modules": targets}
+            self.add_lora(r=stored.get("r", r), alpha=stored.get("alpha", alpha), dropout=0.0, **kwargs)
+        meta = self.load_checkpoint(path)
+        self.lineage = chain
+        return meta
+
     def _merge_checkpoint(self, entry: dict[str, Any], token: str | None = None) -> None:
         from .hub import resolve_resume
         try:

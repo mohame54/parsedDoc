@@ -219,3 +219,74 @@ def test_scoring_forgives_spacing_punctuation_and_slips_but_not_wrong_values():
     assert value_credit("0359 Table 997 #Party 1", "211 W 34th St, New York, NY 10001") == 0.0
     assert value_credit("12", "21") == 0.0 and value_credit("1,200", "1200") == 1.0
     assert score_example("ACME-Inc", "acme inc")["score"] == 1.0           # short answers: punctuation ignored
+
+
+@pytest.mark.parametrize("pred, ref", [("CD1234", "AB1234"), ("5", "-5"), ("15", "1,5"), ("125", "12.5"),
+                                       ("Room 55", "55")])
+def test_identifiers_signs_and_decimal_marks_are_not_ignored(pred, ref):
+    assert value_credit(pred, ref) == 0.0
+    assert score_example(pred, ref)["score"] == 0.0
+
+
+def test_a_different_unit_is_not_a_full_match():
+    assert value_credit("5 mg", "5 kg") < 1.0                       # the shared word still earns partial credit
+
+
+@pytest.mark.parametrize("pred, ref", [("EUR 1.234,50", "1234.5"), ("$-5", "-5"), ("5,00-", "-5"), ("€ 12,-", "12"),
+                                       ("1.234", "1,234"), ("1.000", "1000"), ("RM 9.00", "9"), ("15 %", "15%"),
+                                       ("514.350", "514.35")])
+def test_the_same_amount_written_differently_still_matches(pred, ref):
+    assert value_credit(pred, ref) == 1.0
+
+
+def test_saved_answers_can_be_scored_again(tmp_path, capsys):
+    from train.gen_eval import main
+    rows = [{"task": "field_qa", "prediction": "CD1234", "reference": "AB1234", "score": 1.0},
+            {"task": "field_qa", "prediction": "AB1234", "reference": "AB1234", "score": 1.0}]
+    path = tmp_path / "generations_step_0000001.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    main(["--rescore", str(path)])
+    out = json.loads(capsys.readouterr().out)
+    assert out["score"] == 0.5 and out["per_task"]["field_qa"]["n"] == 2
+
+
+def test_a_fixed_budget_replaces_the_reference_length_and_cut_off_answers_are_flagged(tmp_path):
+    evaluator = _evaluator(tmp_path)
+    wrapper = FakeWrapper()
+    evaluator.generate(wrapper, evaluator.items, budget=33)
+    assert {call["max_new_tokens"] for call in wrapper.base.calls} == {33}
+    assert evaluator.cut_off == [False] * len(evaluator.items)
+    wrapper.base.generate = lambda input_ids, **kw: torch.cat([input_ids, torch.full((len(input_ids), 3), 5)], dim=1)
+    evaluator.generate(wrapper, evaluator.items)
+    assert evaluator.cut_off == [True] * len(evaluator.items)
+
+
+def test_a_run_also_writes_its_summary(tmp_path):
+    evaluator = _evaluator(tmp_path)
+    summary = evaluator.run(FakeWrapper(), step=3)
+    assert json.loads((tmp_path / "gen" / "summary_step_0000003.json").read_text()) == summary
+
+
+def test_the_command_passes_the_language_filter_and_loads_the_adapter_chain(monkeypatch, tmp_path):
+    from train import gen_eval
+    from train.model import DeepSeekOCR
+    seen = {}
+
+    class Model:
+        def load_adapter(self, checkpoint, **kw):
+            seen["checkpoint"] = checkpoint
+            return {"step": 4}
+
+    class Evaluator:
+        def __init__(self, *args, **kw):
+            seen.update(kw)
+
+        def run(self, model, step):
+            return {"step": step}
+
+    monkeypatch.setattr(DeepSeekOCR, "from_pretrained", classmethod(lambda cls, *a, **k: Model()))
+    monkeypatch.setattr(gen_eval, "GenerationEvaluator", Evaluator)
+    monkeypatch.setattr("train.train.build_transform", lambda args: None)
+    gen_eval.main(["--config", "config/train_a100.yaml", "--checkpoint", "c.pt", "--out-dir", str(tmp_path),
+                   "--precision", "fp32"])
+    assert seen["checkpoint"] == "c.pt" and seen["exclude_languages"] == ["de"]

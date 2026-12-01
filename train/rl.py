@@ -6,6 +6,9 @@
     # 2. check the risks of the run (add --processor and --with-model when the files / weights are there)
     python -m train.rl check --data data/rl
 
+    # score a checkpoint on pages it did not train on (build data/rl_val once, with --split val, and keep it)
+    python -m train.rl eval --data data/rl_val --checkpoint X.pt --config config/train_a100.yaml --out eval/sft
+
     # 3. train from the SFT checkpoint
     python -m train.rl train --data data/rl --sft-checkpoint checkpoints/lora_run/final_0000612.pt --out-dir checkpoints/rl
 
@@ -215,6 +218,69 @@ def make_trainer_callback(recorder: RLCheckpointRecorder):
     return RecorderCallback()
 
 
+def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, model: Any,
+                  max_completion_tokens: int, out_dir: Path) -> dict[str, Any]:
+    """Generates an answer for every RL row and scores it the way training does. Writes `predictions.jsonl` and
+    `metrics.json`. A cut-off answer scores as an invalid one; rows longer than the transform allows are counted."""
+    from PIL import Image
+
+    from .rl_checks import oracle_answer
+
+    items, used, too_long = [], [], 0
+    for row in rows:
+        with Image.open(data_dir / row["image"]) as image:
+            page = image.convert("RGB")
+        label = oracle_answer(row)                   # only marks where the prompt ends; the model never sees it
+        if not evaluator.transform.fits([page.size], row["prompt"], label):
+            too_long += 1
+            continue
+        items.append({"images": [page], "prompt": row["prompt"], "label": label})
+        used.append(row)
+    if not used:
+        raise SystemExit(f"no row to evaluate ({too_long} longer than max_length)")
+    answers = evaluator.generate(model, items, budget=max_completion_tokens)
+    cut_off = evaluator.cut_off
+    scored = ["" if cut else answer for answer, cut in zip(answers, cut_off)]
+    columns = {key: [row[key] for row in used] for key in ("reference", "spec", "states", "upright", "tags", "prompt_schema")}
+    results = score_batch(scored, columns)
+    metrics = {"examples": len(used), "skipped_too_long": too_long, "cut_off": sum(cut_off) / len(used),
+               "reward/total": sum(r["total"] for r in results) / len(results), **history_metrics(results)}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = [{"id": row["id"], "prediction": answer, "reference": row["reference"], "states": row["states"],
+              "cut_off": cut, "reward": result["total"], "parts": result["parts"]}
+             for row, answer, cut, result in zip(used, answers, cut_off, results)]
+    (out_dir / "predictions.jsonl").write_text(
+        "\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n", encoding="utf-8")
+    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    return metrics
+
+
+def cmd_eval(args: argparse.Namespace) -> None:
+    from . import distributed as dd
+    from .gen_eval import GenerationEvaluator
+    from .model import DeepSeekOCR
+    from .processors import batch_adapter_for
+    from .train import build_transform, weights_dtype
+    from .train import parse_args as parse_train_args
+
+    data_dir = Path(args.data)
+    rows = load_rows(data_dir)[:args.max_examples]
+    settings = parse_train_args(["--config", args.config])     # model, resolution and length limit, as in SFT
+    device = dd.init_distributed()
+    dtype, _ = dd.resolve_precision(settings.precision, device)
+    model = DeepSeekOCR.from_pretrained(settings.model_id, lang_trained=False, vision_trained=False,
+                                        dtype=weights_dtype(settings, dtype), device_map={"": str(device)})
+    model.load_adapter(args.checkpoint, token=args.hub_token, r=settings.lora_r, alpha=settings.lora_alpha)
+    evaluator = GenerationEvaluator.for_items(
+        build_transform(settings), batch_adapter_for(settings.model_id), [], batch_size=args.batch_size,
+        max_new_tokens=args.max_completion_tokens, precision=settings.precision)
+    try:
+        metrics = evaluate_rows(rows, data_dir, evaluator, model, args.max_completion_tokens, Path(args.out))
+    finally:
+        dd.cleanup()
+    print(json.dumps(metrics, indent=2))
+
+
 def load_wrapper(args: argparse.Namespace, dtype: Any):
     """The model for GRPO. With `--sft-checkpoint` the earlier adapter (and the ones it sits on) is merged into the base
     and a NEW LoRA (--lora-r/--lora-alpha) is attached for this stage; `--same-adapter` instead keeps training the
@@ -259,7 +325,7 @@ def cmd_build(args: argparse.Namespace) -> None:
 
     dataset = DocumentDataset(args.root, args.split, DatasetProcessor(tasks=["extract_to_schema"]),
                               samples_per_document=args.samples_per_document, max_documents=args.max_documents,
-                              seed=args.seed)
+                              seed=args.seed, exclude_languages=args.exclude_languages)
     out_dir = Path(args.out)
     by_id = {record["id"]: record for record in dataset.records}
     stats: collections.Counter = collections.Counter()
@@ -422,6 +488,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--root", required=True, help="the export folder with train.jsonl")
     b.add_argument("--out", required=True, help="where the RL data is written")
     b.add_argument("--split", default="train")
+    b.add_argument("--exclude-languages", nargs="*", default=None,
+                   help="language codes left out, as in the SFT config (e.g. de)")
     b.add_argument("--level", choices=["soft", "strong"], default="strong", help="degradation level (train/degrade.py)")
     b.add_argument("--p-degrade", type=float, default=0.8, help="share of examples that get rotation / noise / blur")
     b.add_argument("--p-clean", type=float, default=0.25,
@@ -457,6 +525,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     t.add_argument("--hub-keep-last", action="store_true")
     t.add_argument("--hub-state", action=argparse.BooleanOptionalAction, default=True,
                    help="include the trainer's optimizer files in each hub folder (--no-hub-state: much smaller)")
+    e = sub.add_parser("eval", help="score an SFT or RL checkpoint on RL data built from a held-out split")
+    e.add_argument("--data", required=True, help="the folder `build --split val` wrote")
+    e.add_argument("--checkpoint", required=True, help="an SFT .pt, or an RL adapter_state.pt (local or hf://)")
+    e.add_argument("--config", required=True, help="the SFT config: model, resolution, length limit")
+    e.add_argument("--out", required=True, help="where metrics.json and predictions.jsonl are written")
+    e.add_argument("--max-completion-tokens", type=int, default=1536)
+    e.add_argument("--batch-size", type=int, default=4)
+    e.add_argument("--max-examples", type=int, default=None)
+    e.add_argument("--hub-token", default=None)
     c = sub.add_parser("check", help="check the risks of the run: data, reward sanity, batching, TRL, processor, model")
     c.add_argument("--data", required=True)
     _model_args(c)
@@ -473,7 +550,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     args = parse_args(argv)
-    {"build": cmd_build, "train": cmd_train, "check": cmd_check, "preview": cmd_preview}[args.command](args)
+    {"build": cmd_build, "train": cmd_train, "check": cmd_check, "preview": cmd_preview,
+     "eval": cmd_eval}[args.command](args)
 
 
 if __name__ == "__main__":

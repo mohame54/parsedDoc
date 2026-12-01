@@ -308,3 +308,86 @@ def test_the_preview_page_shows_every_field_with_its_state(tmp_path):
     page = write_preview(tmp_path, tmp_path / "preview", n=3).read_text()
     assert page.count("class='ex'") == 3 and "answerable" in page
     assert "ana lopez" in page.lower() and '"examples": 6' in page
+
+
+def test_build_leaves_out_the_excluded_languages(monkeypatch, tmp_path):
+    from train import rl
+    seen = {}
+
+    class Dataset:
+        records: list = []
+
+        def __init__(self, *args, **kw):
+            seen.update(kw)
+
+        def __len__(self):
+            return 0
+
+    monkeypatch.setattr("train.dataset.DocumentDataset", Dataset)
+    rl.main(["build", "--root", "x", "--out", str(tmp_path), "--exclude-languages", "de"])
+    assert seen["exclude_languages"] == ["de"]
+    assert rl.parse_args(["build", "--root", "x", "--out", "y"]).exclude_languages is None
+
+
+class _Answers:
+    """Stands in for the generator: returns prepared answers and cut-off flags."""
+
+    def __init__(self, answers, cut_off, fits=lambda *a: True):
+        import types
+        self.answers, self.flags = answers, cut_off
+        self.transform = types.SimpleNamespace(fits=fits)
+
+    def generate(self, model, items, budget=None):
+        self.budget, self.cut_off = budget, self.flags[:len(items)]
+        return self.answers[:len(items)]
+
+
+def test_eval_scores_generated_answers_and_zeroes_cut_off_and_invalid_ones(tmp_path):
+    from train.rl import evaluate_rows
+    from train.rl_checks import oracle_answer
+    rows = build_rich(tmp_path, [rich_item(i) for i in range(3)])
+    perfect = [oracle_answer(r) for r in rows]
+    best = evaluate_rows(rows, tmp_path, _Answers(perfect, [False] * 3), None, 99, tmp_path / "best")
+    assert best["examples"] == 3 and best["reward/valid_json"] == 1.0 and best["cut_off"] == 0
+    evaluator = _Answers([perfect[0], perfect[1], "not json"], [False, True, False])
+    worse = evaluate_rows(rows, tmp_path, evaluator, None, 99, tmp_path / "worse")
+    assert evaluator.budget == 99 and worse["reward/valid_json"] == pytest.approx(1 / 3)
+    assert worse["reward/total"] < best["reward/total"]
+    lines = [json.loads(x) for x in (tmp_path / "worse" / "predictions.jsonl").read_text().splitlines()]
+    assert [x["reward"] > 0 for x in lines] == [True, False, False] and lines[1]["prediction"] == perfect[1]
+    assert json.loads((tmp_path / "worse" / "metrics.json").read_text()) == worse
+
+
+def test_eval_counts_the_rows_that_are_too_long(tmp_path):
+    from train.rl import evaluate_rows
+    from train.rl_checks import oracle_answer
+    rows = build_rich(tmp_path, [rich_item(i) for i in range(2)])
+    lengths = iter([False, True])
+    evaluator = _Answers([oracle_answer(rows[1])], [False], fits=lambda *a: next(lengths))
+    out = evaluate_rows(rows, tmp_path, evaluator, None, 10, tmp_path / "e")
+    assert out["examples"] == 1 and out["skipped_too_long"] == 1
+
+
+def test_the_eval_command_builds_the_model_from_the_sft_config_and_loads_the_checkpoint(monkeypatch, tmp_path):
+    from train import rl
+    from train.gen_eval import GenerationEvaluator
+    from train.model import DeepSeekOCR
+    from train.rl_checks import oracle_answer
+    rows = build_rich(tmp_path, [rich_item(i) for i in range(2)])
+    write_rows(rows, tmp_path)
+    seen = {}
+
+    class Model:
+        def load_adapter(self, checkpoint, **kw):
+            seen.update(kw, checkpoint=checkpoint)
+
+    answers = _Answers([oracle_answer(rows[0])], [False])
+    monkeypatch.setattr(DeepSeekOCR, "from_pretrained", classmethod(lambda cls, *a, **k: Model()))
+    monkeypatch.setattr("train.train.build_transform", lambda settings: answers.transform)
+    monkeypatch.setattr(GenerationEvaluator, "generate",
+                        lambda self, model, items, budget=None: (setattr(self, "cut_off", [False] * len(items)),
+                                                                 answers.answers[:len(items)])[1])
+    rl.main(["eval", "--data", str(tmp_path), "--checkpoint", "c.pt", "--config", "config/train_a100.yaml",
+             "--out", str(tmp_path / "out"), "--max-examples", "1"])
+    assert seen["checkpoint"] == "c.pt" and seen["r"] == 128
+    assert json.loads((tmp_path / "out" / "metrics.json").read_text())["examples"] == 1

@@ -159,3 +159,18 @@ def test_a_frozen_vision_side_stays_frozen_when_continuing_from_a_run_that_train
     assert not _non_adapter_trainable(second) and not second.vision_trained
     assert any("lora_" in n for n, p in second.named_parameters() if p.requires_grad)
     assert torch.equal(second.base.model.vision_tower.weight, first.base.model.vision_tower.weight)
+
+
+def test_load_adapter_rebuilds_a_later_stage_with_the_adapters_under_it(base, tmp_path):
+    _, first, out_first = _stage(base, tmp_path, "sft", r=2, alpha=4)
+    _, second, out_second = _stage(base, tmp_path, "rl", previous=first, r=4, alpha=8)
+    for path, expected, depth in ((first, out_first, 0), (second, out_second, 1)):
+        wrapper = _wrapper(base)
+        meta = wrapper.load_adapter(path, r=64, alpha=64)            # the stored shape wins over these
+        wrapper.eval()
+        with torch.no_grad():
+            assert torch.allclose(wrapper(X), expected, atol=1e-5)
+        assert meta["step"] == 7 and len(wrapper.lineage) == depth
+    first.unlink()
+    with pytest.raises(FileNotFoundError, match="lineage"):
+        _wrapper(base).load_adapter(second)

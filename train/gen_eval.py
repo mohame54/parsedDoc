@@ -6,6 +6,7 @@ it is used: it gets the page and the prompt only, generates the answer, and the 
     # a saved checkpoint (the adapter you trained), on the validation split
     python -m train.gen_eval --config config/train.yaml --checkpoint checkpoints/lora_run/final_0000612.pt
     python -m train.gen_eval --config config/train.yaml --no-adapter          # the base model, for comparison
+    python -m train.gen_eval --rescore generations_step_0000612.jsonl         # saved answers, current scorer
 
 During training the same check runs before the first step (the base model) and at the end, and every
 `--gen-eval-every` steps if asked: `--gen-eval`.
@@ -137,16 +138,34 @@ def is_null(text: Any) -> bool:
     return normalise(text) in NULLISH
 
 
+# What may stand around a number and leave it the same number. Anything else (`AB1234`) makes it not a number.
+CURRENCY = (r"(?:us\$|ca\$|au\$|nz\$|hk\$|s\$|r\$|[$€£¥₹₩₽¢]|"
+            r"(?:usd|eur|gbp|jpy|cny|chf|cad|aud|nzd|hkd|sgd|inr|egp|sar|aed|myr|zar|rm|rs\.?|dm)(?![a-z]))")
+
+
 def parse_number(text: Any) -> float | None:
-    """A number written the way documents write them: `$1,234.50`, `1.234,50 EUR`, `(12)`, `15%`, `7569000.0`."""
-    s = str(text).strip()
+    """A number written the way documents write them: `$1,234.50`, `1.234,50 EUR`, `(12)`, `15%`, `7569000.0`.
+    Only a sign, parentheses, a percent sign and a known currency may surround the digits."""
+    s = str(text).replace(" ", " ").strip()
     if not s:
         return None
-    negative = s.startswith("(") and s.endswith(")") or s.startswith("-") or s.startswith("\u2212")
-    s = re.sub(r"(?i)^[\s(+\-\u2212]*|[)\s]*$", "", s)
-    s = re.sub(r"(?i)^(?:[^\d.,]{1,4})\s*(?=\d)", "", s)                  # a leading currency sign or code
-    s = re.sub(r"(?i)\s*(?:%|[^\d.,\s]{1,4}|\s)$", "", s)                  # a trailing %, unit or currency code
-    s = s.replace("\u00a0", " ").replace("'", "")
+    negative = s.startswith("(") and s.endswith(")")
+    if negative:
+        s = s[1:-1].strip()
+    s = re.sub(r"(?<=\d)[.,]-{1,2}", "", s)                                # `12,-` is a whole amount
+    while True:
+        before = s
+        if s[:1] in ("-", "−"):
+            negative, s = True, s[1:]
+        elif s[:1] == "+":
+            s = s[1:]
+        if len(s) > 1 and s[-1] in ("-", "−"):
+            negative, s = True, s[:-1]
+        s = re.sub(rf"(?i)^\s*{CURRENCY}\s*", "", s)
+        s = re.sub(rf"(?i)\s*(?:{CURRENCY}|%)\s*$", "", s).strip()
+        if s == before:
+            break
+    s = s.replace("'", "")
     if re.fullmatch(r"\d{1,3}(?: \d{3})+(?:[.,]\d+)?", s):
         s = s.replace(" ", "")
     if not re.fullmatch(r"\d[\d.,]*|[.,]\d+", s):
@@ -165,6 +184,21 @@ def parse_number(text: Any) -> float | None:
     except ValueError:
         return None
     return -value if negative else value
+
+
+def _number_readings(text: Any, value: float) -> list[float]:
+    """Every number the text can mean: a single mark before exactly three digits (`1.234`) is a decimal point in one
+    country and a thousands separator in another, so both count."""
+    digits = re.search(r"(?<![\d.,])[1-9]\d{0,2}[.,]\d{3}(?![\d.,])", str(text))
+    if not digits:
+        return [value]
+    whole = float(re.sub(r"[.,]", "", digits[0]))
+    sign = -1.0 if value < 0 else 1.0
+    return [value, sign * whole, sign * whole / 1000]
+
+
+def _numbers_agree(a: list[float], b: list[float]) -> bool:
+    return any(abs(x - y) <= 1e-9 * max(1.0, abs(y)) for x in a for y in b)
 
 
 def _year(text: str) -> int:
@@ -254,14 +288,14 @@ def value_credit(predicted: str, reference: str) -> float:
     p_null, r_null = is_null(predicted), is_null(reference)
     if p_null or r_null:
         return 1.0 if p_null and r_null else 0.0
+    x, y = parse_number(predicted), parse_number(reference)
+    if x is not None and y is not None:                    # before `squash`, which would drop signs and decimal marks
+        return 1.0 if _numbers_agree(_number_readings(predicted, x), _number_readings(reference, y)) else 0.0
     a, b = squash(predicted), squash(reference)
     if a and a == b:
         return 1.0
     if not a or not b:                                                     # only symbols (a checkbox): exact compare
         return 1.0 if normalise(predicted) == normalise(reference) else 0.0
-    x, y = parse_number(predicted), parse_number(reference)
-    if x is not None and y is not None:
-        return 1.0 if abs(x - y) <= 1e-9 * max(1.0, abs(y)) else 0.0
     p_date, r_date = parse_dates(predicted), parse_dates(reference)
     if p_date and r_date:
         return 1.0 if _dates_agree(p_date, r_date) else 0.0
@@ -491,6 +525,16 @@ class GenerationEvaluator:
                  len(self.items), ", ".join(f"{t}:{n}" for t, n in sorted(taken.items())), self.skipped_long,
                  max_new_tokens)
 
+    @classmethod
+    def for_items(cls, transform, adapter: Callable[[dict], dict] | None, items: list[dict], max_new_tokens: int = 2048,
+                  batch_size: int = 4, precision: str = "auto") -> "GenerationEvaluator":
+        """A generator over examples built elsewhere ({"images", "prompt", "label"}), without a dataset split."""
+        self = cls.__new__(cls)
+        self.transform, self.adapter, self.items = transform, adapter, items
+        self.max_new_tokens, self.batch_size, self.precision = max_new_tokens, batch_size, precision
+        self.out_dir, self.skipped_long, self.cut_off = None, 0, []
+        return self
+
     # -- one batch -------------------------------------------------------------------------------
     def _inputs(self, chunk: list[dict]) -> tuple[dict[str, Any], int, int]:
         features = [self.transform(item["images"], item["prompt"], item["label"]) for item in chunk]
@@ -511,7 +555,9 @@ class GenerationEvaluator:
         return kwargs, width, min(self.max_new_tokens, int(longest_answer * 1.25) + 16)
 
     @torch.no_grad()
-    def generate(self, model, items: list[dict]) -> list[str]:
+    def generate(self, model, items: list[dict], budget: int | None = None) -> list[str]:
+        """One answer per item. `budget` fixes the number of new tokens; by default it follows the reference's
+        length. `self.cut_off` says for every answer whether it stopped without an end-of-text token."""
         from . import distributed as dd
         from .processors.base import to_device
         from .processors.deepseekOcr import EOS_ID
@@ -522,14 +568,16 @@ class GenerationEvaluator:
         was_training = model.training
         model.eval()
         answers: list[str] = []
+        self.cut_off: list[bool] = []
         try:
             for start in range(0, len(items), self.batch_size):
-                kwargs, width, budget = self._inputs(items[start:start + self.batch_size])
+                kwargs, width, needed = self._inputs(items[start:start + self.batch_size])
                 kwargs = to_device(kwargs, device)
                 with dd.autocast(device, amp_dtype):
-                    out = inner.base.generate(**kwargs, max_new_tokens=budget, do_sample=False, use_cache=True,
+                    out = inner.base.generate(**kwargs, max_new_tokens=budget or needed, do_sample=False, use_cache=True,
                                               eos_token_id=EOS_ID, pad_token_id=self.transform._pad_token_id())
                 for row in out[:, width:].tolist():
+                    self.cut_off.append(EOS_ID not in row)
                     row = row[:row.index(EOS_ID)] if EOS_ID in row else row   # up to the end-of-text token
                     answers.append(self.transform.tokenizer.decode(row, skip_special_tokens=True))
         finally:
@@ -561,6 +609,7 @@ class GenerationEvaluator:
                 self.out_dir.mkdir(parents=True, exist_ok=True)
                 path = self.out_dir / f"generations_step_{step:07d}.jsonl"
                 path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+                (self.out_dir / f"summary_step_{step:07d}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
             scalars = {"gen/score": summary["score"] or 0.0, "gen/json_valid": summary["json_valid"] or 0.0}
             scalars.update({f"gen/{task}": info["score"] for task, info in summary["per_task"].items()})
             if logger is not None:
@@ -576,26 +625,36 @@ class GenerationEvaluator:
 
 # ---- the command: score a saved checkpoint --------------------------------------------------------------
 
+def rescore(path: str | Path) -> dict[str, Any]:
+    """Scores the answers of a saved `generations_step_N.jsonl` again with the current scorer (no model needed)."""
+    with Path(path).open(encoding="utf-8") as handle:
+        rows = [json.loads(line) for line in handle if line.strip()]
+    return summarise([{"task": row["task"], **score_example(row["prediction"], row["reference"])} for row in rows])
+
+
 def main(argv: list[str] | None = None) -> None:
     from corpus.logs import configure
 
     from . import distributed as dd
-    from .hub import resolve_resume
-    from .model import DeepSeekOCR
+    from .model import DeepSeekOCR, parse_targets
     from .processors import batch_adapter_for
     from .train import build_transform, parse_args, weights_dtype
 
     own = argparse.ArgumentParser(add_help=False)
     own.add_argument("--checkpoint", help="a .pt checkpoint or hf://user/repo/last/training_state.pt")
+    own.add_argument("--rescore", help="a saved generations_step_N.jsonl: score its answers again and exit")
     own.add_argument("--no-adapter", action="store_true", help="score the base model without the adapter")
     own.add_argument("--samples-per-task", type=int, default=3)
     own.add_argument("--max-new-tokens", type=int, default=2048)
     own.add_argument("--gen-batch-size", type=int, default=4)
     own.add_argument("--split", default="val")
     known, rest = own.parse_known_args(argv)
+    if known.rescore:
+        print(json.dumps(rescore(known.rescore), indent=2))
+        return
     if any(flag in (rest or []) for flag in ("-h", "--help")):
         print(__doc__)
-        print("options of this command: --checkpoint FILE | --no-adapter, --samples-per-task N, --max-new-tokens N, "
+        print("options of this command: --checkpoint FILE | --no-adapter | --rescore FILE, --samples-per-task N, --max-new-tokens N, "
               "--gen-batch-size N, --split NAME; every other option is the one of `python -m train.train` "
               "(use the same --config as the run)\n")
     args = parse_args(rest)
@@ -611,15 +670,16 @@ def main(argv: list[str] | None = None) -> None:
                                         dtype=weights_dtype(args, dtype), device_map={"": str(device)})
     step = 0
     if not known.no_adapter:
-        if args.lora:
-            model.add_lora(r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout)
-        meta = model.load_checkpoint(resolve_resume(known.checkpoint, args.hub_token), map_location="cpu")
+        # the config's LoRA shape is only for old checkpoints that do not record their own
+        meta = model.load_adapter(known.checkpoint, token=args.hub_token, r=args.lora_r, alpha=args.lora_alpha,
+                                  target_modules=None if args.lora_targets is None else parse_targets(args.lora_targets))
         step = int(meta.get("step") or 0)
         log.info("loaded the checkpoint from step %d", step)
     evaluator = GenerationEvaluator(
         args.root, transform, batch_adapter_for(args.model_id), split=known.split,
         samples_per_task=known.samples_per_task, max_new_tokens=known.max_new_tokens,
         batch_size=known.gen_batch_size, preset=args.preset, max_documents=args.val_max_documents, precision=args.precision,
+        exclude_languages=args.exclude_languages,
         out_dir=Path(args.out_dir) / ("generations_base" if known.no_adapter else "generations"))
     summary = evaluator.run(model, step)
     print(json.dumps(summary, indent=2))
