@@ -233,6 +233,7 @@ def load_wrapper(args: argparse.Namespace, dtype: Any):
         wrapper.add_lora(r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout, **new)
         if args.sft_checkpoint:
             wrapper.load_checkpoint(resolve_resume(args.sft_checkpoint, args.hub_token), map_location="cpu")
+    wrapper.apply_training(lang_trained=True, vision_trained=False)      # RL trains the language adapter only
     return wrapper
 
 

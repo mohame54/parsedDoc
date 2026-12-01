@@ -130,3 +130,32 @@ def test_a_quantized_base_cannot_merge_and_adapters_cannot_be_attached_twice(bas
     attached.add_lora(r=2, alpha=4, target_modules=["proj"])
     with pytest.raises(RuntimeError, match="before add_lora"):
         attached.continue_from(first)
+
+
+def _non_adapter_trainable(wrapper):
+    return {n.split("model.", 1)[1] for n, p in wrapper.named_parameters() if p.requires_grad and "lora_" not in n}
+
+
+def test_a_trained_vision_side_trains_its_own_weights_under_lora(base):
+    wrapper = DeepSeekOCR(copy.deepcopy(base), lang_trained=True, vision_trained=True)
+    wrapper.add_lora(r=2, alpha=4, target_modules=r".*language_model.*proj$")
+    names = _non_adapter_trainable(wrapper)
+    assert any("vision_tower" in n for n in names) and any("multi_modal_projector" in n for n in names)
+    assert any("view_separator" in n for n in names)
+    assert not any("language_model" in n or "lm_head" in n for n in names)
+    wrapper.eval().train()                                       # the freezing survives a mode switch
+    assert _non_adapter_trainable(wrapper) == names
+
+
+def test_a_frozen_vision_side_stays_frozen_when_continuing_from_a_run_that_trained_it(base, tmp_path):
+    first = DeepSeekOCR(copy.deepcopy(base), lang_trained=True, vision_trained=True)
+    first.add_lora(r=2, alpha=4, target_modules=r".*language_model.*proj$")
+    with torch.no_grad():
+        first.base.model.vision_tower.weight.add_(1.0)
+    path = tmp_path / "sft.pt"
+    first.save_checkpoint(path, step=1, model_state=first.trainable_state_dict())
+    second = _wrapper(base)                                      # vision_trained=False
+    second.continue_from(path, r=2, alpha=4, target_modules=r".*language_model.*proj$")
+    assert not _non_adapter_trainable(second) and not second.vision_trained
+    assert any("lora_" in n for n, p in second.named_parameters() if p.requires_grad)
+    assert torch.equal(second.base.model.vision_tower.weight, first.base.model.vision_tower.weight)

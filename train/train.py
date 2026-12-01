@@ -324,8 +324,9 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
                      n_ckpt)
         trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
         total = sum(p.numel() for p in model.parameters())
+        adapters = sum(p.numel() for n, p in model.named_parameters() if p.requires_grad and "lora_" in n)
         log.info("trainable parameters: %s of %s (%.2f%%)%s", f"{trainable:,}", f"{total:,}", 100 * trainable / total,
-                 " - LoRA adapters only" if args.lora else "")
+                 f" - {adapters:,} in LoRA adapters, {trainable - adapters:,} in full weights" if args.lora else "")
         log.info("starting training: strategy %s, %d epoch(s)", args.strategy, args.epochs)
 
         def make_optimizer(named_params):

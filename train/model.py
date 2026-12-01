@@ -36,8 +36,9 @@ class DeepSeekOCR(nn.Module):
     eval mode (no dropout) even while the wrapper is in train mode.
 
     LoRA / QLoRA: ``add_lora`` wraps ``self.model`` with PEFT. Chains are then resolved
-    through the PEFT-unwrapped base model. Under LoRA only the ``lora_`` adapter tensors
-    inside a trained group are trainable; the base weights stay frozen.
+    through the PEFT-unwrapped base model. Under LoRA the language side trains only its
+    ``lora_`` adapter tensors. A trained vision group has no adapters by default and
+    trains its own weights (not under QLoRA, where it stays frozen).
     """
 
     LANG_MODULES = ("model.language_model", "lm_head")
@@ -83,13 +84,21 @@ class DeepSeekOCR(nn.Module):
     # ---- freezing ----------------------------------------------------------------------
 
     def set_train_chain(self, chains: tuple[str, ...] | list[str], training: bool) -> None:
-        """Set requires_grad and train/eval mode for every module/parameter on ``chains``."""
-        for chain in chains:
-            target = self._resolve_from_hf(chain)
+        """Set requires_grad and train/eval mode for every module/parameter on ``chains``.
+
+        Under LoRA the language side trains its adapters only. A vision group without adapters trains fully;
+        one that has adapters (custom ``target_modules``) or is quantized trains the adapters only."""
+        targets = [(chain, self._resolve_from_hf(chain)) for chain in chains]
+        adapters_only = self.lora_enabled and (
+            self.quantization is not None
+            or any(chain in self.LANG_MODULES for chain in chains)
+            or any("lora_" in name for _, target in targets if isinstance(target, nn.Module)
+                   for name, _ in target.named_parameters()))
+        for _, target in targets:
             if isinstance(target, nn.Parameter):
                 target.requires_grad_(training)
                 continue
-            if self.lora_enabled:
+            if adapters_only:
                 # Only the adapters train; base weights (and lm_head) stay frozen.
                 for name, param in target.named_parameters():
                     param.requires_grad_(training and "lora_" in name)
@@ -162,7 +171,8 @@ class DeepSeekOCR(nn.Module):
         """Wrap the language model with LoRA adapters. Call once, before optimizer creation.
 
         On a quantized model the k-bit preparation (fp32 norms, input grads) runs first.
-        Vision-side LoRA is not added; the vision group stays frozen unless trained fully.
+        Vision-side LoRA is not added by default; the vision group trains fully when
+        ``vision_trained`` is set, and stays frozen otherwise.
         """
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
@@ -198,6 +208,8 @@ class DeepSeekOCR(nn.Module):
         checkpoint's own adapter shape is read from it; `old_r` / `old_alpha` / `old_target_modules` are only for
         checkpoints written before that was stored (they default to the standard targets). Needs an unquantized base (a quantized one cannot be merged into).
 
+        Which sides train stays as set on this wrapper, not as recorded in the earlier checkpoints.
+
         Returns the checkpoint's metadata. Optimizer, scheduler and step are NOT restored: this is a new run (use
         --resume to carry on the same one)."""
         from .hub import resolve_resume
@@ -206,6 +218,7 @@ class DeepSeekOCR(nn.Module):
         if self.quantization is not None:
             raise RuntimeError("cannot merge an earlier adapter into a quantized base; continue from an unquantized "
                                "model (the new stage can still be LoRA)")
+        trained = self.lang_trained, self.vision_trained      # loading a checkpoint overwrites these
         path = resolve_resume(str(checkpoint), token)
         head = torch.load(path, map_location="cpu", weights_only=False)
         chain = list(head.get("lineage") or [])
@@ -222,6 +235,7 @@ class DeepSeekOCR(nn.Module):
         else:                                                    # a full fine-tune: its weights simply replace the base's
             self.load_checkpoint(path)
         self.lineage = chain
+        self.lang_trained, self.vision_trained = trained
         kwargs = {} if target_modules is None else {"target_modules": target_modules}
         self.add_lora(r=r, alpha=alpha, dropout=dropout, **kwargs)
         return {k: head.get(k) for k in ("step", "extra")}

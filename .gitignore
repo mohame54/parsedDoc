@@ -13,3 +13,4 @@ data/
 modal_app.py
 tests/test_modal_app.py
 modal_dashboard.py
+report/

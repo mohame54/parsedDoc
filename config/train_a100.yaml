@@ -44,7 +44,7 @@ data:
   samples_per_document: 12      # examples drawn per document per epoch, a different task / format each time
   exclude_languages: [de]      # ISO codes left out of training, validation and the generation check (null = keep all)
   max_documents: null          # use only the first N documents (null = all); handy for an overfit test
-  val_max_documents: 64        # validate on the first N documents of val.jsonl (null = all); each pass costs time
+  val_max_documents: 256        # validate on the first N documents of val.jsonl (null = all); each pass costs time
   augment: "soft"              # soft | strong: how hard a degraded training page is hit (validation is never degraded)
   augment_p: 0.2               # share of training examples that get degraded (0.2 = a fifth); 0 = off
   extended_p: 0.3              # share of schema extractions in the extended format (confidence, reason, rotation)
