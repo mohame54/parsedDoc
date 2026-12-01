@@ -24,18 +24,25 @@ import difflib
 import json
 import random
 import re
+import statistics
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from .degrade import plan_example, render, upright_turn
+from .degrade import SEVERITIES, damage, plan_example, render, upright_turn
 from .gen_eval import flatten, fold, is_null, schema_from_prompt, squash
 from .rl_prompts import build_prompt, sample_spec, wrap_answer, wrap_schema
 
-MASKS = ("blur", "downscale", "noise", "bar", "stain")
-MASK_STATE = {"blur": "partial", "downscale": "partial", "noise": "must_abstain", "bar": "must_abstain",
-              "stain": "must_abstain"}
-MASK_TAG = {"blur": "blurry", "downscale": "blurry", "noise": "noisy", "bar": "occluded", "stain": "occluded"}
+# mild / medium / severe are the compression and re-saving damage of train/degrade.py; the rest hide the box outright.
+MASKS = ("mild", "medium", "severe", "noise", "bar", "stain")
+MASK_WEIGHTS = (0.30, 0.25, 0.20, 0.25 / 3, 0.25 / 3, 0.25 / 3)
+# what the field should be after the mask, if OCR agrees (see step 3 of build_example)
+MASK_STATE = {"mild": "answerable", "medium": "partial", "severe": "must_abstain", "noise": "must_abstain",
+              "bar": "must_abstain", "stain": "must_abstain"}
+MASK_TAG = {"mild": "blurry", "medium": "blurry", "severe": "blurry", "noise": "noisy", "bar": "occluded",
+            "stain": "occluded"}                      # used only on fields that do not end up answerable
+PAGE_DAMAGE_P = 0.25           # share of examples whose whole page is damaged (when pages are degraded at all)
+PAGE_SEVERITIES = ("mild", "medium")      # never severe: nothing on such a page could be asked for
 TARGET_FRACTION = 0.3          # share of the localised fields that get masked on an example
 MIN_VALUE_LENGTH = 3           # shorter values are too easy to find again by accident, so they are not masked
 DECOYS = (1, 2)                # decoy masks per page: they carry no target, so a mask alone is not a signal
@@ -50,20 +57,24 @@ def _box(box: list[float]) -> tuple[int, int, int, int]:
     return max(0, x0), max(0, y0), max(x0 + 1, x1), max(y0 + 1, y1)
 
 
+def _blend_edges(damaged: Image.Image, original: Image.Image) -> Image.Image:
+    """Fades the damage in over the outermost pixels, so the region does not end in a sharp rectangle."""
+    w, h = damaged.size
+    edge = max(1, min(w, h) // 12)
+    alpha = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(alpha).rectangle((edge, edge, w - 1 - edge, h - 1 - edge), fill=255)
+    return Image.composite(damaged, original, alpha.filter(ImageFilter.GaussianBlur(radius=edge / 2)))
+
+
 def mask_region(image: Image.Image, box: list[float], kind: str, rng: random.Random) -> Image.Image:
-    """Makes the box unreadable in the given way, and leaves every other pixel alone."""
+    """Damages or hides the box in the given way, and leaves every other pixel alone."""
     if kind not in MASKS:
         raise ValueError(f"unknown mask {kind!r}")
     out = image.convert("RGB").copy()
     x0, y0, x1, y1 = _box(box)
     region = out.crop((x0, y0, x1, y1))
-    if kind == "blur":
-        region = region.filter(ImageFilter.GaussianBlur(radius=rng.uniform(3.0, 6.0)))
-    elif kind == "downscale":
-        w, h = region.size
-        factor = rng.choice((4, 6, 8))
-        region = region.resize((max(1, w // factor), max(1, h // factor)), Image.Resampling.BILINEAR)
-        region = region.resize((w, h), Image.Resampling.NEAREST)
+    if kind in SEVERITIES:                                      # the box's short side is the height of its text
+        region = _blend_edges(damage(region, rng, kind, min(region.size)), region)
     elif kind == "noise":
         import numpy as np
         gen = np.random.default_rng(rng.getrandbits(32))
@@ -231,15 +242,21 @@ def _decoys(size: tuple[int, int], taken: list[list[float]], rng: random.Random)
     return boxes
 
 
+def _pick_mask(rng: random.Random) -> str:
+    return rng.choices(MASKS, weights=MASK_WEIGHTS)[0]
+
+
 def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[[Image.Image], list[dict]],
                   ocr_text: Callable[[Image.Image], str], level: str = "strong", p_degrade: float = 1.0,
                   eligible: set[str] | dict[str, str] | None = None, p_clean: float = 0.25,
-                  stats: collections.Counter | None = None) -> dict[str, Any]:
+                  stats: collections.Counter | None = None, p_page: float | None = None) -> dict[str, Any]:
     """One RL example. `eligible` limits the fields that may be masked (e.g. the extracted, high-confidence ones); as
     a dict {path: text as printed on the page} the printed text is what OCR is searched for. `stats` counts what the
     OCR guards did (localised / ambiguous / flipped back to readable / downgraded because OCR was blind).
     `p_clean` is the chance that no field is masked at all (the page may still be turned and degraded): without such
     examples nearly every example holds an unreadable field and "abstain" looks safer than it is.
+    `p_page` (default PAGE_DAMAGE_P) is the chance that the whole page is also resized and re-saved (mild or medium);
+    it applies only when pages are degraded at all (`p_degrade` > 0 and `level` not "off").
     Returns the prompt and label for the RL format and the metadata the reward needs."""
     if len(base["images"]) != 1:
         raise ValueError("RL v1 takes single-page examples (rotate and mask one page); filter the others out")
@@ -258,26 +275,37 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
     boxes = localise(needles, lines, stats)
     clean = rng.random() < p_clean
     chosen = [] if clean else [p for p in sorted(boxes) if rng.random() < TARGET_FRACTION]
-    masks: dict[str, str] = {p: rng.choice(MASKS) for p in chosen}
+    masks: dict[str, str] = {p: _pick_mask(rng) for p in chosen}
     page = pages[0]
     for path in chosen:
         page = mask_region(page, boxes[path], masks[path], rng)
     for box in _decoys(page.size, [boxes[p] for p in chosen], rng):
-        page = mask_region(page, box, rng.choice(MASKS), rng)
+        page = mask_region(page, box, _pick_mask(rng), rng)
     stats["masked"] += len(chosen)
     # the checks below only concern masked fields, so a page without one needs no further OCR (the slow part)
     masked_text = ocr_text(page) if masks else ""               # the masked page as OCR reads it, before it is turned
 
-    # 2. turn and degrade the masked page
+    # 2. damage the whole page now and then, then turn and degrade it
+    p_page = PAGE_DAMAGE_P if p_page is None else p_page
+    page_severity = None
+    if lines and level != "off" and p_degrade > 0 and rng.random() < p_page:
+        page_severity = rng.choice(PAGE_SEVERITIES)
+        text_px = statistics.median(min(l["box_px"][2] - l["box_px"][0], l["box_px"][3] - l["box_px"][1])
+                                    for l in lines)
+        page = damage(page, rng, page_severity, text_px)
+        stats[f"page_{page_severity}"] += 1
     plan = plan_example(rng, level, 1, p=p_degrade)
     if plan is not None:
+        if page_severity is not None:                           # damaged already: only turn it and change the contrast
+            plan = [{**plan[0], "noise": 0.0, "blur": 0.0, "jpeg": 100}]
         page = render(page, plan[0])
     upright = upright_turn(plan[0]) if plan is not None else 0.0
     pages = [page]
 
-    # 3. state of every field: masked ones by mask kind, unless the value is still readable on either page, and
-    #    "unreadable" only when OCR proves it can read this page (the unmasked fields are the controls)
-    final_text = masked_text if plan is None or not masks else ocr_text(pages[0])
+    # 3. state of every field: masked ones by mask kind, corrected by what OCR can still read, and "unreadable" only
+    #    when OCR proves it can read this page (the unmasked fields are the controls)
+    unchanged = plan is None and page_severity is None
+    final_text = ocr_text(pages[0]) if page_severity is not None or (masks and not unchanged) else masked_text
     controls = [p for p in boxes if p not in masks] if masks else []
     recall = sum(still_readable(needles[p], [final_text]) for p in controls) / len(controls) if controls else None
     blind = recall is None or len(controls) < MIN_CONTROLS or recall < MIN_RECALL
@@ -285,16 +313,33 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
         stats["blind_examples"] += 1
     states: dict[str, str] = {}
     tags: dict[str, str] = {}
+    damaged: set[str] = set()                      # damaged or covered, and not merely "OCR cannot tell"
     for path, kind in masks.items():
-        if still_readable(needles[path], [masked_text, final_text]):
+        damaged.add(path)
+        readable = still_readable(needles[path], [masked_text, final_text])
+        if kind == "mild":
+            if readable:
+                continue                                        # as intended: damaged, and still to be read
+            state = "partial"                                   # harder than intended: no penalty either way
+            stats["mild_unread"] += 1
+        elif readable:
             stats["flipped_readable"] += 1                      # still there: the model should read it, not abstain
             continue
-        state = MASK_STATE[kind]
+        else:
+            state = MASK_STATE[kind]
         if state == "must_abstain" and blind:
             state = "partial"                                   # OCR cannot vouch for this page: no penalty either way
+            damaged.discard(path)
             stats["downgraded_blind"] += 1
         states[path] = state
         tags[path] = MASK_TAG[kind]
+    if page_severity is not None:                               # fields the page damage itself took away
+        for path in boxes:
+            if path not in states and not still_readable(needles[path], [final_text]):
+                states[path], tags[path] = "partial", "blurry"
+                stats["page_unread"] += 1
+    if page_severity is not None:
+        damaged |= {path for path, value in leaves.items() if not is_null(value) and path not in masks}
     for path in leaves:
         states.setdefault(path, "answerable")
 
@@ -308,5 +353,5 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
     stats.update(f"state_{state}" for state in states.values())
     return {"id": base["id"], "prompt": prompt, "label": label, "images": pages, "reference": base["label"],
             "ocr_recall": recall,
-            "states": states, "tags": tags, "upright": upright, "spec": spec.to_dict() if spec else None,
-            "degradation": plan}
+            "states": states, "tags": tags, "damaged": sorted(damaged), "upright": upright, "spec": spec.to_dict() if spec else None,
+            "degradation": plan, "page_damage": page_severity}

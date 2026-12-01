@@ -116,7 +116,7 @@ def _rl_components() -> list[dict[str, Any]]:
     the reward's own (train/rl_reward.py)."""
     from .rl_reward import WEIGHTS
     meaning = {"content": "right values; abstaining on unreadable fields; no invented values",
-               "calibration": "stated confidence matches being right", "schema": "answer follows the prompt's schema",
+               "calibration": "stated confidence matches being right", "damaged": "careful answers on damaged and unreadable text", "schema": "answer follows the prompt's schema",
                "rotation": "reported page rotation is right", "reason": "reason tag matches the degradation"}
     return [{"title": f"{part}: {meaning.get(part, part)} (weight {weight:.0%} of the reward)",
              "series": [(f"reward/{part}", part)], "smooth": [f"reward/{part}"]} for part, weight in WEIGHTS.items()]

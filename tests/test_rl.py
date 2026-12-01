@@ -423,7 +423,9 @@ def test_a_dataset_build_reads_each_original_page_once_and_keeps_the_order(monke
     assert rows == plain
 
 
-def test_a_page_without_a_masked_field_is_not_read_again(tmp_path):
+def test_a_page_without_a_masked_field_is_not_read_again(monkeypatch, tmp_path):
+    monkeypatch.setattr("train.rl_data.PAGE_DAMAGE_P", 0.0)          # a damaged page is read again, on purpose
+
     def never(image):
         raise AssertionError("no OCR needed")
 

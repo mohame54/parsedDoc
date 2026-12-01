@@ -143,6 +143,67 @@ def render(image: Image.Image, info: dict[str, Any]) -> Image.Image:
     return out
 
 
+# ---- compression and re-saving damage, in three severities ------------------------------------------------
+# The recipe of Real-ESRGAN (arXiv 2107.10833), two rounds of blur -> resize -> noise -> JPEG, with the strength
+# tied to how many pixels tall the text is left at its smallest point: print is comfortable above about 11 px and
+# breaks down around 5 px.
+
+@dataclass(frozen=True)
+class Severity:
+    text_px: tuple[float, float]      # text height left at the smallest point
+    blur: tuple[float, float]         # Gaussian sigma of the first round, in pixels
+    noise: tuple[float, float]        # Gaussian noise sigma, 0-255 units
+    jpeg: tuple[int, int]             # JPEG quality
+
+
+SEVERITIES: dict[str, Severity] = {
+    "mild": Severity((11.0, 14.0), (0.2, 0.8), (1.0, 6.0), (60, 90)),
+    "medium": Severity((8.0, 10.0), (0.3, 0.9), (3.0, 10.0), (40, 70)),
+    "severe": Severity((3.6, 4.8), (0.6, 1.4), (5.0, 15.0), (25, 50)),
+}
+RESAMPLING = (Image.Resampling.BOX, Image.Resampling.BILINEAR, Image.Resampling.BICUBIC)
+SHARPEN_P = 0.2                       # an over-sharpened save now and then: the halos ("ringing") of real re-saves
+
+
+def _noisy(image: Image.Image, sigma: float, gen: np.random.Generator) -> Image.Image:
+    """Gray noise (the same on the three channels), as scans and recompressed documents mostly show."""
+    arr = np.asarray(image, dtype=np.float32) + gen.normal(0, sigma, (image.height, image.width, 1))
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+
+
+def _saved(image: Image.Image, quality: int) -> Image.Image:
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=quality)
+    buffer.seek(0)
+    with Image.open(buffer) as reread:
+        return reread.convert("RGB")
+
+
+def damage(image: Image.Image, rng: random.Random, severity: str, text_px: float) -> Image.Image:
+    """The image (a crop or a whole page) as if it had been resized, pasted and saved again: same size, deterministic
+    for the same `rng`. `text_px` is the height of its text in pixels; text is shrunk to the severity's height and
+    never enlarged."""
+    if severity not in SEVERITIES:
+        raise ValueError(f"unknown severity {severity!r}; expected one of {list(SEVERITIES)}")
+    level = SEVERITIES[severity]
+    out = image.convert("RGB")
+    size = out.size
+    smallest = max(1.0, text_px / rng.uniform(*level.text_px))        # the total shrink factor
+    first = smallest ** rng.uniform(0.35, 0.65)                       # shared between the two rounds
+    gen = np.random.default_rng(rng.getrandbits(32))
+    for round_number, factor in enumerate((first, smallest)):
+        weaker = 1.0 if round_number == 0 else 0.6
+        out = out.filter(ImageFilter.GaussianBlur(radius=rng.uniform(*level.blur) * weaker))
+        target = (max(1, round(size[0] / factor)), max(1, round(size[1] / factor)))
+        out = out.resize(target, rng.choice(RESAMPLING))
+        out = _noisy(out, rng.uniform(*level.noise) * weaker, gen)
+        out = _saved(out, rng.randint(*level.jpeg))
+    out = out.resize(size, rng.choice(RESAMPLING[1:]))
+    if rng.random() < SHARPEN_P:
+        out = out.filter(ImageFilter.UnsharpMask(radius=1.5, percent=80, threshold=2))
+    return _saved(out, rng.randint(max(level.jpeg[0], 50), 95))
+
+
 def degrade(image: Image.Image, rng: random.Random, level: str | Level = "soft") -> tuple[Image.Image, dict[str, Any]]:
     """One page: draw its parameters and render them. Returns the image and `info` (with `upright`)."""
     info = draw(rng, level_for(level) if isinstance(level, str) else level)

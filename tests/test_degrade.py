@@ -124,3 +124,42 @@ def test_augment_p_is_the_share_of_examples_that_get_degraded(tmp_path):
                              augment="soft", augment_p=share)
         degraded = sum("augment" in ds[(0, i)] for i in range(len(ds)))
         assert abs(degraded / len(ds) - share) < 0.06, (share, degraded / len(ds))
+
+
+def _striped_page():
+    from PIL import Image
+    page = Image.new("RGB", (400, 80), "white")
+    for x in range(20, 380, 8):
+        page.paste((0, 0, 0), (x, 30, x + 3, 50))                      # strokes of text 20 px tall
+    return page
+
+
+def test_damage_keeps_the_size_is_repeatable_and_grows_with_the_severity():
+    import random
+
+    import numpy as np
+    from train.degrade import SEVERITIES, damage
+    page = _striped_page()
+    errors = {}
+    for severity in SEVERITIES:
+        outs = [damage(page, random.Random(seed), severity, 20) for seed in range(8)]
+        assert all(o.size == page.size and o.mode == "RGB" for o in outs)
+        assert outs[0].tobytes() == damage(page, random.Random(0), severity, 20).tobytes()
+        assert outs[0].tobytes() != outs[1].tobytes()                  # random from sample to sample
+        errors[severity] = np.mean([np.abs(np.asarray(o, float) - np.asarray(page, float)).mean() for o in outs])
+    assert 0 < errors["mild"] < errors["medium"] < errors["severe"]
+
+
+def test_damage_never_enlarges_small_text_and_refuses_unknown_severities(monkeypatch):
+    import random
+
+    import pytest
+    from PIL import Image
+    from train.degrade import damage
+    sizes = []
+    original = Image.Image.resize
+    monkeypatch.setattr(Image.Image, "resize", lambda self, size, *a, **k: sizes.append(size) or original(self, size, *a, **k))
+    damage(_striped_page(), random.Random(0), "mild", 6)               # already smaller than the mild height
+    assert sizes and set(sizes) == {(400, 80)}
+    with pytest.raises(ValueError):
+        damage(_striped_page(), random.Random(0), "ruined", 20)

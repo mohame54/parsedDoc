@@ -22,7 +22,8 @@ from .gen_eval import flatten, is_null, record_label
 from .rl_prompts import AnswerSpec, wrap_answer
 from .rl_reward import reward_rl, score_rl
 
-REQUIRED_COLUMNS = ("prompt", "image", "reference", "upright", "spec", "states", "tags", "prompt_schema", "base_schema")
+REQUIRED_COLUMNS = ("prompt", "image", "reference", "upright", "spec", "states", "tags", "prompt_schema", "base_schema",
+                    "damaged")
 GRPO_CONFIG_NEEDED = ("num_generations", "max_completion_length")                 # without these the run cannot work
 GRPO_CONFIG_USED = ("learning_rate", "beta", "loss_type", "per_device_train_batch_size", "gradient_accumulation_steps",
                     "max_steps", "bf16", "remove_unused_columns", "report_to", "save_steps", "logging_steps", "seed")
@@ -66,19 +67,20 @@ def _row_parts(row: dict[str, Any]):
             json.loads(row["prompt_schema"]) if row["prompt_schema"] else None, json.loads(row["base_schema"]))
 
 
-def _answer(row: dict[str, Any], null_paths: set[str]) -> str:
+def _answer(row: dict[str, Any], null_paths: set[str], unsure: set[str] | None = None) -> str:
     reference, spec, states, tags, _, base = _row_parts(row)
     values = _null_out(reference, null_paths)
     if spec is None:
         return json.dumps(values)
     reasons = {p: t for p, t in tags.items() if states.get(p) != "answerable"}
-    return wrap_answer(values, base, spec, upright=row["upright"], reasons=reasons)
+    return wrap_answer(values, base, spec, upright=row["upright"], reasons=reasons, unsure=unsure)
 
 
 def oracle_answer(row: dict[str, Any]) -> str:
-    """The best answer: every value, except null on the fields the page makes unreadable."""
+    """The best answer: every value, except null on the fields the page makes unreadable, and medium confidence on
+    the damaged ones."""
     states = json.loads(row["states"])
-    return _answer(row, {p for p, s in states.items() if s == "must_abstain"})
+    return _answer(row, {p for p, s in states.items() if s == "must_abstain"}, set(json.loads(row["damaged"])))
 
 
 def guess_answer(row: dict[str, Any]) -> str:
@@ -93,7 +95,8 @@ def blank_answer(row: dict[str, Any]) -> str:
 
 def _score(row: dict[str, Any], answer: str) -> dict[str, Any]:
     reference, spec, states, tags, schema, _ = _row_parts(row)
-    return score_rl(answer, row["reference"], spec, states, row["upright"], tags, schema)
+    return score_rl(answer, row["reference"], spec, states, row["upright"], tags, schema,
+                    json.loads(row["damaged"]))
 
 
 # ---- data ------------------------------------------------------------------------------------------------
@@ -111,13 +114,14 @@ def check_data(rows: list[dict[str, Any]], data_dir: Path, max_completion_tokens
         try:
             with Image.open(data_dir / row["image"]) as image:
                 image.load()
-            for column in ("spec", "states", "tags", "prompt_schema", "base_schema", "reference"):
+            for column in ("spec", "states", "tags", "prompt_schema", "base_schema", "reference", "damaged"):
                 if row[column]:
                     json.loads(row[column])
         except Exception as error:                                   # noqa: BLE001 - report, do not stop
             broken.append(f"{row.get('id')}: {type(error).__name__}: {error}")
     if broken:
-        extra = " (rebuild the data: older builds lack `base_schema`)" if any("base_schema" in b for b in broken) else ""
+        extra = " (rebuild the data: older builds lack `base_schema` or `damaged`)" \
+            if any("base_schema" in b or "damaged" in b for b in broken) else ""
         return [Check("data rows", "fail", f"{len(broken)} of {len(rows)} rows unusable, e.g. {broken[0]}{extra}")]
     out.append(Check("data rows", "pass", f"{len(rows)} rows, every image opens and every JSON column parses"))
 
@@ -342,7 +346,8 @@ def check_model(model_id: str, load_wrapper: Callable[[], Any], row: dict[str, A
         decoded = processor.batch_decode(generated[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
         reward = reward_rl(decoded, row["reference"], json.loads(row["spec"]) if row["spec"] else None,
                            json.loads(row["states"]), row["upright"], json.loads(row["tags"]),
-                           json.loads(row["prompt_schema"]) if row["prompt_schema"] else None)
+                           json.loads(row["prompt_schema"]) if row["prompt_schema"] else None,
+                           json.loads(row["damaged"]))
         out.append(Check("generation", "pass", f"generated 16 tokens from the processor's inputs and scored them "
                                                f"({reward:.2f}); the chain model -> text -> reward runs"))
     except Exception as error:                                       # noqa: BLE001

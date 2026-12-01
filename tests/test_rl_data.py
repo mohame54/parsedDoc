@@ -192,7 +192,8 @@ def test_a_value_readable_before_the_turn_is_not_marked_unreadable():
 
     for seed in range(15):
         calls.clear()
-        ex = build_example(base(), random.Random(seed), text_lines, ocr, level="strong", p_degrade=1.0, p_clean=0.0)
+        ex = build_example(base(), random.Random(seed), text_lines, ocr, level="strong", p_degrade=1.0, p_clean=0.0,
+                           p_page=0.0)                                     # page damage has its own rule
         assert set(ex["states"].values()) == {"answerable"}
 
 
@@ -220,3 +221,85 @@ def test_near_matching_forgives_one_garbled_character_but_not_short_values():
     assert not still_readable("Ana Lopez", ["total john smith due"])
     assert still_readable("12.5", ["x 12.5 y"]) and not still_readable("12.5", ["x 12.6 y"])
     assert not still_readable("", ["anything"])
+
+
+def _only(monkeypatch, kind):
+    """Every mask drawn is `kind`."""
+    monkeypatch.setattr("train.rl_data._pick_mask", lambda rng: kind)
+
+
+def _build(text, **kw):
+    """The first seed that masks at least one field."""
+    options = {"level": "off", "p_degrade": 0.0, "p_clean": 0.0, **kw}
+    for seed in range(40):
+        stats = collections.Counter()
+        ex = build_example(base(), random.Random(seed), text_lines, text, stats=stats, **options)
+        if stats["masked"]:
+            return ex, stats
+    raise AssertionError("no seed masked a field")
+
+
+ALL_TEXT = "Ana Lopez 2017-06-30 12.5"
+
+
+def _reads_everything(image):
+    return ALL_TEXT
+
+
+@pytest.mark.parametrize("kind, state", [("medium", "partial"), ("severe", "partial"), ("mild", "partial"),
+                                         ("bar", "partial")])
+def test_what_ocr_cannot_read_on_a_blind_page_is_never_penalised(monkeypatch, kind, state):
+    _only(monkeypatch, kind)
+    ex, _ = _build(text=no_text)                       # OCR reads nothing, so it cannot vouch for the page
+    assert {s for s in ex["states"].values() if s != "answerable"} == {state}
+
+
+@pytest.mark.parametrize("kind", ["mild", "medium", "severe"])
+def test_a_damaged_value_ocr_still_reads_stays_answerable(monkeypatch, kind):
+    _only(monkeypatch, kind)
+    ex, _ = _build(text=_reads_everything)
+    assert set(ex["states"].values()) == {"answerable"} and ex["tags"] == {}
+
+
+@pytest.mark.parametrize("kind, state", [("mild", "partial"), ("medium", "partial"), ("severe", "must_abstain")])
+def test_each_severity_gets_its_label_when_ocr_reads_the_rest_of_the_page(monkeypatch, kind, state):
+    import train.rl_data as rl_data
+    _only(monkeypatch, kind)
+    real = rl_data.still_readable
+    # three located fields; OCR reads every one of them except the name
+    monkeypatch.setattr(rl_data, "localise", lambda needles, lines, stats=None: {p: [20, 20, 160, 44] for p in needles})
+    monkeypatch.setattr(rl_data, "still_readable", lambda value, texts: str(value).lower() != "ana lopez" and real(value, texts))
+    for seed in range(100):
+        stats = collections.Counter()
+        ex = build_example(base(), random.Random(seed), text_lines, _reads_everything, level="off", p_degrade=0.0,
+                           p_clean=0.0, stats=stats)
+        if stats["masked"] == 1 and ex["states"]["name"] != "answerable":
+            break
+    assert ex["states"]["name"] == state and ex["tags"] == {"name": "blurry"}
+
+
+def test_page_damage_turns_what_it_destroys_into_partial_and_replaces_the_blur_and_noise():
+    ex = build_example(base(), random.Random(1), text_lines, no_text, level="strong", p_degrade=1.0, p_clean=1.0,
+                       p_page=1.0)
+    assert ex["page_damage"] in ("mild", "medium")
+    assert set(ex["states"].values()) == {"partial"} and set(ex["tags"].values()) == {"blurry"}
+    assert (ex["degradation"][0]["noise"], ex["degradation"][0]["blur"], ex["degradation"][0]["jpeg"]) == (0.0, 0.0, 100)
+    kept = build_example(base(), random.Random(1), text_lines, _reads_everything, level="strong", p_degrade=1.0,
+                         p_clean=1.0, p_page=1.0)
+    assert set(kept["states"].values()) == {"answerable"}
+
+
+def test_pages_that_are_not_degraded_are_never_damaged():
+    for options in ({"level": "off", "p_degrade": 1.0}, {"level": "strong", "p_degrade": 0.0}):
+        ex = build_example(base(), random.Random(0), text_lines, no_text, p_page=1.0, **options)
+        assert ex["page_damage"] is None
+
+
+def test_the_mask_shares_cover_every_mask():
+    from train.rl_data import MASK_STATE, MASK_TAG, MASK_WEIGHTS, _pick_mask
+    assert len(MASK_WEIGHTS) == len(MASKS) and sum(MASK_WEIGHTS) == pytest.approx(1.0)
+    assert set(MASK_STATE) == set(MASK_TAG) == set(MASKS)
+    rng = random.Random(0)
+    drawn = collections.Counter(_pick_mask(rng) for _ in range(4000))
+    assert drawn["mild"] > drawn["severe"] > drawn["bar"] > 0
+

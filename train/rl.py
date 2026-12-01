@@ -47,7 +47,7 @@ from .rl_reward import history_metrics, score_rl
 log = logging.getLogger("train.rl")
 
 DEFAULT_MODEL = "deepseek-community/DeepSeek-OCR-2"
-JSON_COLUMNS = ("spec", "states", "tags", "prompt_schema")      # dicts are stored as JSON strings (Arrow-safe)
+JSON_COLUMNS = ("spec", "states", "tags", "prompt_schema", "damaged")      # dicts are stored as JSON strings (Arrow-safe)
 
 
 # ---- the data -------------------------------------------------------------------------------------------
@@ -83,7 +83,8 @@ def build_row(n: int, item: dict[str, Any], out_dir: Path, ocr_lines: Callable =
             "reference": example["reference"], "upright": float(example["upright"]),
             "base_schema": json.dumps(schema),
             "spec": json.dumps(example["spec"]), "states": json.dumps(example["states"]),
-            "tags": json.dumps(example["tags"]), "prompt_schema": json.dumps(wrapped)}
+            "tags": json.dumps(example["tags"]), "prompt_schema": json.dumps(wrapped),
+            "damaged": json.dumps(example["damaged"])}
 
 
 def build_rows(items: Iterable[dict[str, Any]], out_dir: Path, ocr_lines: Callable = rapidocr_lines,
@@ -232,7 +233,8 @@ def score_batch(completions: Any, columns: dict[str, Any]) -> list[dict[str, Any
     """`score_rl` for every completion, each with its own row of the dataset columns (they arrive as lists)."""
     return [score_rl(completion_text(completion), columns["reference"][i], _load(columns["spec"][i]),
                      states=_load(columns["states"][i]) or {}, upright=columns["upright"][i],
-                     tags=_load(columns["tags"][i]) or {}, prompt_schema=_load(columns["prompt_schema"][i]))
+                     tags=_load(columns["tags"][i]) or {}, prompt_schema=_load(columns["prompt_schema"][i]),
+                     damaged=(_load(columns["damaged"][i]) or []) if "damaged" in columns else [])
             for i, completion in enumerate(completions or [])]
 
 
@@ -345,7 +347,8 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
     answers = evaluator.generate(model, items, budget=max_completion_tokens)
     cut_off = evaluator.cut_off
     scored = ["" if cut else answer for answer, cut in zip(answers, cut_off)]
-    columns = {key: [row[key] for row in used] for key in ("reference", "spec", "states", "upright", "tags", "prompt_schema")}
+    columns = {key: [row[key] for row in used] for key in ("reference", "spec", "states", "upright", "tags",
+                                                           "prompt_schema", "damaged")}
     results = score_batch(scored, columns)
     metrics = {"examples": len(used), "skipped_too_long": too_long, "cut_off": sum(cut_off) / len(used),
                "reward/total": sum(r["total"] for r in results) / len(results), **history_metrics(results)}

@@ -103,33 +103,39 @@ def wrap_schema(schema: dict[str, Any], spec: AnswerSpec | None) -> dict[str, An
     return out
 
 
+_CONF_HINT = {"percent": "0-100: low is up to 40, medium up to 75, high above that",
+              "unit": "0-1: low is up to 0.4, medium up to 0.75, high above that",
+              "level": "low, medium or high"}
 _CONF_NULL = {"percent": 0, "unit": 0.0, "level": "low"}
 _CONF_SURE = {"percent": 100, "unit": 1.0, "level": "high"}
+_CONF_UNSURE = {"percent": 60, "unit": 0.6, "level": "medium"}
 
 
-def _wrap_value(plain: Any, schema: dict[str, Any], spec: AnswerSpec, reasons: dict[str, str], path: str) -> Any:
+def _wrap_value(plain: Any, schema: dict[str, Any], spec: AnswerSpec, reasons: dict[str, str], path: str,
+                unsure: set[str]) -> Any:
     if schema.get("type") == "object" and "properties" in schema and isinstance(plain, dict):
-        return {k: _wrap_value(plain.get(k), schema["properties"][k], spec, reasons, f"{path}.{k}" if path else k)
+        return {k: _wrap_value(plain.get(k), schema["properties"][k], spec, reasons, f"{path}.{k}" if path else k, unsure)
                 for k in schema["properties"] if k in plain or k in schema.get("required", [])}
     if schema.get("type") == "array" and isinstance(schema.get("items"), dict) and isinstance(plain, list):
-        return [_wrap_value(item, schema["items"], spec, reasons, f"{path}[{record_label(item, i)}]")
+        return [_wrap_value(item, schema["items"], spec, reasons, f"{path}[{record_label(item, i)}]", unsure)
                 for i, item in enumerate(plain)]
     if plain is None:
         out = {spec.value_key: None, spec.confidence_key: _CONF_NULL[spec.scale]}
     else:
-        out = {spec.value_key: plain, spec.confidence_key: _CONF_SURE[spec.scale]}
+        sure = _CONF_UNSURE if path in unsure else _CONF_SURE
+        out = {spec.value_key: plain, spec.confidence_key: sure[spec.scale]}
     if spec.reason_key:
         out[spec.reason_key] = reasons.get(path, "none")
     return out
 
 
 def wrap_answer(plain: Any, schema: dict[str, Any], spec: AnswerSpec | None, upright: float | None = None,
-                reasons: dict[str, str] | None = None) -> str:
+                reasons: dict[str, str] | None = None, unsure: set[str] | None = None) -> str:
     """The reference answer for the label: values from the plain reference, a sure confidence on every present
-    value and a low one on every null, the reason tag from `reasons` (path -> tag), and the upright turn."""
+    value (medium on the paths in `unsure`) and a low one on every null, the reason tag from `reasons` (path -> tag), and the upright turn."""
     if spec is None:
         return json.dumps(plain, ensure_ascii=False)
-    out = _wrap_value(plain, schema, spec, reasons or {}, "")
+    out = _wrap_value(plain, schema, spec, reasons or {}, "", unsure or set())
     if spec.rotation_key and upright is not None:
         out[spec.rotation_key] = round(float(upright), 3)
     return json.dumps(out, ensure_ascii=False)
@@ -143,8 +149,10 @@ def build_prompt(prompt: str, schema: dict[str, Any], spec: AnswerSpec | None) -
     if spec is None:
         return prompt
     rules = [f"For each value, give `{spec.value_key}` (the value, or null) and `{spec.confidence_key}` "
-             f"({'0-100' if spec.scale == 'percent' else '0-1' if spec.scale == 'unit' else 'low, medium or high'}). "
-             "If you cannot read a value, or you are guessing, use null with a low confidence instead of an invented value."]
+             f"({_CONF_HINT[spec.scale]}). "
+             "Use high confidence only for text you can read clearly. Where text is blurred, damaged or covered you "
+             "may work out the value, but give it low or medium confidence; if you can barely read it or not at all, "
+             "use null or your best guess with low confidence. A wrong value on damaged text costs much more than null."]
     if spec.reason_key:
         rules.append(f"Put the reason in `{spec.reason_key}` when you are unsure (blurry, occluded, cut_off, rotated, "
                      "noisy), otherwise none.")

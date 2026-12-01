@@ -134,7 +134,7 @@ def test_rl_reports_have_a_panel_per_reward_component_and_a_graph_for_the_final_
     components = mpimg.imread(out / "reward_components.png")
     total = mpimg.imread(out / "reward.png")
     assert components.shape[0] > 2.5 * total.shape[0]              # one tall figure: several panels vs a single one
-    assert set(WEIGHTS) == {"content", "calibration", "schema", "rotation", "reason"}
+    assert set(WEIGHTS) == {"content", "damaged", "calibration", "schema", "rotation", "reason"}
 
 
 def test_a_rising_reward_with_falling_accuracy_and_more_nulls_is_flagged(tmp_path):

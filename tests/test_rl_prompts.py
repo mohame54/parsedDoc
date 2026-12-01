@@ -40,7 +40,9 @@ def test_the_prompt_keeps_its_wording_and_shows_the_wrapped_schema():
     spec = SPECS[0]
     prompt = build_prompt(PROMPT, wrap_schema(SCHEMA, spec), spec)
     assert prompt.startswith("Read the receipt. Use null when unreadable.")
-    assert "guessing" in prompt and f"`{spec.rotation_key}`" in prompt
+    assert "Use high confidence only for text you can read clearly" in prompt
+    boundary = {"percent": "low is up to 40", "unit": "low is up to 0.4", "level": "low, medium or high"}[spec.scale]
+    assert boundary in prompt and f"`{spec.rotation_key}`" in prompt
     assert schema_from_prompt(prompt) == wrap_schema(SCHEMA, spec)
 
 

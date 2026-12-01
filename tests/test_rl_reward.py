@@ -108,18 +108,90 @@ def test_aggregate_reports_rates_and_auroc():
     assert perfect["auroc"] is not None
 
 
-def test_a_correct_value_on_a_field_labelled_unreadable_is_not_punished():
-    """The label may be the thing that is wrong (OCR lost a value that is still on the page)."""
-    right = r(out(name=("ana", 60)))
-    wrong = r(out(name=("bob", 60)))
-    abstained = r(out(name=(None, 5)))
-    assert right["stats"]["must_abstain"]["readable"] == 1 and right["stats"]["must_abstain"]["wrong"] == 0
-    assert wrong["stats"]["must_abstain"]["wrong"] == 1 and wrong["stats"]["must_abstain"]["readable"] == 0
-    assert abstained["total"] > right["total"] > wrong["total"]      # abstaining still beats a lucky guess
-
-
 def test_the_readable_despite_mask_rate_is_reported():
     from train.rl_reward import history_metrics
     rows = [r(out(name=("ana", 60))), r(out(name=(None, 5)))]
     assert aggregate(rows)["per_state"]["must_abstain"]["readable_rate"] == 0.5
     assert history_metrics(rows)["behaviour/readable_despite_mask_must_abstain"] == 0.5
+
+
+def _field(value, confidence, state="must_abstain", damaged=False, plain=False):
+    """Score of a one-field answer. `confidence` is on the 0-1 scale."""
+    from train.rl_prompts import AnswerSpec
+    spec = None if plain else AnswerSpec("value", "confidence", "unit", None, None)
+    answer = {"name": value} if plain else {"name": {"value": value, "confidence": confidence}}
+    if confidence is None and not plain:
+        del answer["name"]["confidence"]
+    return score_rl(json.dumps(answer), json.dumps({"name": "Ana Lopez"}), spec, {"name": state},
+                    damaged=["name"] if damaged else [])
+
+
+LOW, MEDIUM, HIGH = 0.2, 0.6, 0.9
+RIGHT, WRONG = "Ana Lopez", "Bob Stone"
+
+
+def _points(*args, **kw):
+    """The field reward back from the `damaged` part."""
+    return round(_field(*args, **kw)["parts"]["damaged"] * 3 - 2, 2)
+
+
+@pytest.mark.parametrize("state", ["answerable", "partial"])
+@pytest.mark.parametrize("value, confidence, points", [
+    (RIGHT, LOW, 1.0), (RIGHT, MEDIUM, 1.0), (RIGHT, HIGH, -0.25),
+    (WRONG, LOW, -1.0), (WRONG, MEDIUM, -1.5), (WRONG, HIGH, -2.0),
+    (None, LOW, 0.0), (None, HIGH, 0.0)])
+def test_a_damaged_field_rewards_careful_reading_and_punishes_wrong_values_by_confidence(state, value, confidence, points):
+    assert _points(value, confidence, state, damaged=True) == pytest.approx(points, abs=0.01)
+
+
+@pytest.mark.parametrize("value, confidence, points", [
+    (None, LOW, 0.5), (None, MEDIUM, -0.5), (None, HIGH, -0.5),
+    (RIGHT, LOW, 0.75), (RIGHT, MEDIUM, -0.5), (RIGHT, HIGH, -0.5),
+    (WRONG, LOW, -0.25), (WRONG, MEDIUM, -1.5), (WRONG, HIGH, -2.0)])
+def test_an_unreadable_field_allows_a_guess_only_at_low_confidence(value, confidence, points):
+    assert _points(value, confidence) == pytest.approx(points, abs=0.01)
+
+
+def test_a_nearly_right_value_on_damaged_text_is_wrong():
+    assert _points("Ana Lopes", LOW, "partial", damaged=True) == pytest.approx(-1.0, abs=0.01)
+
+
+def test_the_plain_format_and_an_unreadable_confidence():
+    assert _points(RIGHT, None, "partial", damaged=True, plain=True) == pytest.approx(1.0, abs=0.01)
+    assert _points(WRONG, None, "partial", damaged=True, plain=True) == pytest.approx(-1.0, abs=0.01)
+    assert _points(None, None, plain=True) == pytest.approx(0.5, abs=0.01)
+    assert _points(WRONG, None, plain=True) == pytest.approx(-1.0, abs=0.01)
+    assert _points(WRONG, "n/a", "partial", damaged=True) == pytest.approx(-1.5, abs=0.01)    # unreadable: medium
+
+
+def test_the_numeric_scales_are_split_into_the_three_bands():
+    from train.rl_reward import confidence_band
+    assert [confidence_band(x) for x in (0.0, 0.4, 0.41, 0.75, 0.76, 1.0)] == ["low", "low", "medium", "medium",
+                                                                              "high", "high"]
+
+
+def test_an_untouched_field_still_wants_high_confidence_on_a_right_value():
+    sure, unsure = _field(RIGHT, HIGH, "answerable"), _field(RIGHT, LOW, "answerable")
+    assert sure["total"] > unsure["total"] and "damaged" not in sure["parts"]
+
+
+def test_one_confident_wrong_damaged_value_is_not_diluted_by_clean_fields():
+    ref = {f"f{i}": f"value {i}" for i in range(20)}
+    spec = AnswerSpec("value", "confidence", "unit", None, None)
+    answer = {k: {"value": v, "confidence": 1.0} for k, v in ref.items()}
+
+    def total(value, confidence):
+        answer["f0"] = {"value": value, "confidence": confidence}
+        return score_rl(json.dumps(answer), json.dumps(ref), spec, {"f0": "partial"}, damaged=["f0"])["total"]
+
+    assert total("value 0", MEDIUM) - total("wrong", HIGH) > 0.25
+    assert total(None, LOW) > total("wrong", LOW) > total("wrong", HIGH)
+
+
+def test_violations_and_the_mean_confidence_are_reported():
+    from train.rl_reward import history_metrics
+    out = history_metrics([_field(WRONG, HIGH, "partial", damaged=True), _field(RIGHT, LOW, "partial", damaged=True),
+                           _field(None, LOW), _field(WRONG, LOW), _field(None, HIGH)])
+    assert out["behaviour/violation_rate_damaged"] == pytest.approx(0.5)
+    assert out["behaviour/violation_rate_unreadable"] == pytest.approx(1 / 3)
+    assert out["behaviour/mean_confidence_must_abstain"] == pytest.approx((0.2 + 0.2 + 0.9) / 3, abs=1e-4)
