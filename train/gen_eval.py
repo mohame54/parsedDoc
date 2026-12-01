@@ -39,6 +39,8 @@ from typing import Any, Callable
 
 import torch
 
+from corpus.progress import Progress
+
 log = logging.getLogger("train.gen")
 
 ID_KEYS = ("name", "id", "field", "key", "field_id", "table_id", "figure_id", "element_id", "row_id", "label")
@@ -570,6 +572,7 @@ class GenerationEvaluator:
         answers: list[str] = []
         self.cut_off: list[bool] = []
         try:
+            bar = Progress(total=len(items), desc="generating", unit="example", disable=not dd.is_main())
             for start in range(0, len(items), self.batch_size):
                 kwargs, width, needed = self._inputs(items[start:start + self.batch_size])
                 kwargs = to_device(kwargs, device)
@@ -580,6 +583,8 @@ class GenerationEvaluator:
                     self.cut_off.append(EOS_ID not in row)
                     row = row[:row.index(EOS_ID)] if EOS_ID in row else row   # up to the end-of-text token
                     answers.append(self.transform.tokenizer.decode(row, skip_special_tokens=True))
+                bar.update(len(answers) - bar.n)
+            bar.close()
         finally:
             model.train(was_training)
         return answers

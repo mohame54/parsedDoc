@@ -391,3 +391,48 @@ def test_the_eval_command_builds_the_model_from_the_sft_config_and_loads_the_che
              "--out", str(tmp_path / "out"), "--max-examples", "1"])
     assert seen["checkpoint"] == "c.pt" and seen["r"] == 128
     assert json.loads((tmp_path / "out" / "metrics.json").read_text())["examples"] == 1
+
+
+class _Draws:
+    """Two documents, two draws each; both draws of a document share an id, as the real dataset's can."""
+    records = [{"id": "doc:0"}, {"id": "doc:1"}]
+
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, index):
+        return rich_item(index % 2)
+
+
+def test_draws_that_share_an_id_keep_their_own_image(tmp_path):
+    rows = build_rich(tmp_path, [rich_item(0), rich_item(0), rich_item(0)])
+    assert len({r["id"] for r in rows}) == 1 and len({r["image"] for r in rows}) == 3
+
+
+def test_a_dataset_build_reads_each_original_page_once_and_keeps_the_order(monkeypatch, tmp_path):
+    from train import rl
+    reads = []
+    monkeypatch.setattr(rl, "rapidocr_lines", lambda image: reads.append(1) or RICH_LINES)
+    monkeypatch.setattr(rl, "rapidocr_text", _reads)
+    options = {"level": "strong", "p_degrade": 0.0, "seed": 3, "p_clean": 0.0}
+    rows = rl.build_dataset_rows(_Draws(), tmp_path / "a", options)
+    assert [r["image"][7:13] for r in rows] == ["000000", "000001", "000002", "000003"]
+    assert len(reads) == 1                              # the two documents render the same page here
+    plain = rl.build_rows([_Draws()[i] for i in range(4)], tmp_path / "b", lambda im: RICH_LINES, _reads,
+                          eligible=lambda item_id: {}, **options)
+    assert rows == plain
+
+
+def test_a_page_without_a_masked_field_is_not_read_again(tmp_path):
+    def never(image):
+        raise AssertionError("no OCR needed")
+
+    rows = build_rows([rich_item(0)], tmp_path, lambda im: RICH_LINES, never, level="strong", p_degrade=1.0, p_clean=1.0)
+    assert set(json.loads(rows[0]["states"]).values()) == {"answerable"}
+
+
+def test_the_build_options_default_to_the_cpu_and_the_small_model():
+    from train import rl
+    args = rl.parse_args(["build", "--root", "x", "--out", "y"])
+    assert (args.workers, args.ocr_model, args.ocr_device) == (None, "small", "cpu")
+    assert rl.default_workers("cuda", 2) <= 4

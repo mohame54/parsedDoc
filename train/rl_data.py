@@ -80,17 +80,65 @@ def mask_region(image: Image.Image, box: list[float], kind: str, rng: random.Ran
     return out
 
 
+OCR_MODELS = ("tiny", "small", "medium")      # PP-OCRv6 sizes: faster and rougher ... slower and more accurate
 _ENGINE = None
+_ENGINE_PARAMS: dict[str, Any] = {}
+
+
+def configure_ocr(model: str = "small", device: str = "cpu", threads: int | None = None, device_id: int = 0) -> None:
+    """The settings of the OCR engine `rapidocr_lines` uses (it is built on the next call). `device="cuda"` needs
+    the onnxruntime-gpu package; `threads` limits each engine's CPU threads, for several builder processes."""
+    global _ENGINE, _ENGINE_PARAMS
+    if model not in OCR_MODELS:
+        raise ValueError(f"unknown OCR model {model!r}; known: {', '.join(OCR_MODELS)}")
+    params: dict[str, Any] = {}
+    if model != "small":                                    # `small` is RapidOCR's own default
+        from rapidocr.utils.typings import ModelType
+        params.update({"Det.model_type": ModelType(model), "Rec.model_type": ModelType(model)})
+    if threads:
+        params.update({"EngineConfig.onnxruntime.intra_op_num_threads": threads,
+                       "EngineConfig.onnxruntime.inter_op_num_threads": 1})
+    if device == "cuda":
+        require_cuda_ocr()
+        params.update({"EngineConfig.onnxruntime.use_cuda": True,
+                       "EngineConfig.onnxruntime.cuda_ep_cfg.device_id": device_id})
+    _ENGINE, _ENGINE_PARAMS = None, params
+
+
+def require_cuda_ocr() -> None:
+    """Fails when onnxruntime cannot use the GPU, instead of silently running the OCR on the CPU."""
+    import onnxruntime
+    if hasattr(onnxruntime, "preload_dlls"):                # the CUDA libraries that ship with torch
+        import torch  # noqa: F401
+        onnxruntime.preload_dlls()
+    if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+        raise RuntimeError("--ocr-device cuda needs onnxruntime-gpu: uninstall onnxruntime, then install "
+                           "onnxruntime-gpu")
+
+
+def _engine():
+    global _ENGINE
+    if _ENGINE is None:
+        from rapidocr import RapidOCR
+        _ENGINE = RapidOCR(params=_ENGINE_PARAMS or None)
+    return _ENGINE
+
+
+def fetch_ocr_models(model: str = "small") -> None:
+    """Downloads the model files if they are missing. Call it once before starting several builder processes:
+    processes downloading the same file at the same time corrupt it."""
+    configure_ocr(model)
+    # RapidOCR loads (and downloads) a model only when it first needs it, so read a page with text on it
+    page = Image.new("RGB", (160, 40), (255, 255, 255))
+    ImageDraw.Draw(page).text((8, 12), "Invoice 12345", fill=(0, 0, 0))
+    rapidocr_lines(page.resize((640, 160), Image.Resampling.NEAREST))
+    configure_ocr(model)                                     # drop the engine; each process builds its own
 
 
 def rapidocr_lines(image: Image.Image) -> list[dict[str, Any]]:
     """OCR lines with pixel boxes from RapidOCR (already a dependency; the models ship with the package, so it runs
     offline). The polygon is reduced to its enclosing box, which is what the masks need."""
-    global _ENGINE
-    if _ENGINE is None:
-        from rapidocr import RapidOCR
-        _ENGINE = RapidOCR()
-    result = _ENGINE(image.convert("RGB"))
+    result = _engine()(image.convert("RGB"))
     if not result or result.txts is None:
         return []
     lines = []
@@ -217,7 +265,8 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
     for box in _decoys(page.size, [boxes[p] for p in chosen], rng):
         page = mask_region(page, box, rng.choice(MASKS), rng)
     stats["masked"] += len(chosen)
-    masked_text = ocr_text(page)                                # the masked page as OCR reads it, before it is turned
+    # the checks below only concern masked fields, so a page without one needs no further OCR (the slow part)
+    masked_text = ocr_text(page) if masks else ""               # the masked page as OCR reads it, before it is turned
 
     # 2. turn and degrade the masked page
     plan = plan_example(rng, level, 1, p=p_degrade)
@@ -228,8 +277,8 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
 
     # 3. state of every field: masked ones by mask kind, unless the value is still readable on either page, and
     #    "unreadable" only when OCR proves it can read this page (the unmasked fields are the controls)
-    final_text = masked_text if plan is None else ocr_text(pages[0])
-    controls = [p for p in boxes if p not in masks]
+    final_text = masked_text if plan is None or not masks else ocr_text(pages[0])
+    controls = [p for p in boxes if p not in masks] if masks else []
     recall = sum(still_readable(needles[p], [final_text]) for p in controls) / len(controls) if controls else None
     blind = recall is None or len(controls) < MIN_CONTROLS or recall < MIN_RECALL
     if masks and blind:

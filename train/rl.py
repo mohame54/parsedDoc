@@ -25,18 +25,23 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import hashlib
 import html
 import json
 import logging
+import multiprocessing
+import os
 import random
 import re
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from corpus.progress import Progress
+
 from .gen_eval import schema_from_prompt, suspicious_reference
 from .hub import state_name
 from .metrics import HistoryLog
-from .rl_data import build_example, rapidocr_lines, rapidocr_text
+from .rl_data import OCR_MODELS, build_example, configure_ocr, fetch_ocr_models, rapidocr_lines, rapidocr_text, require_cuda_ocr
 from .rl_reward import history_metrics, score_rl
 
 log = logging.getLogger("train.rl")
@@ -58,6 +63,29 @@ def eligible_anchors(record: dict[str, Any]) -> dict[str, str]:
             if f.get("status") == "extracted" and f.get("confidence") == "high" and f.get("raw_value")}
 
 
+def build_row(n: int, item: dict[str, Any], out_dir: Path, ocr_lines: Callable = rapidocr_lines,
+              ocr_text: Callable = rapidocr_text, level: str = "strong", p_degrade: float = 0.8, seed: int = 0,
+              p_clean: float = 0.25, eligible: Callable[[str], Any] | None = None,
+              stats: collections.Counter | None = None) -> dict[str, Any] | None:
+    """The row of item number `n`, its image saved under `out_dir`/images, or None when the item is not usable.
+    Everything random is seeded by `n` and the item, so the order the rows are built in does not matter."""
+    schema = schema_from_prompt(item["prompt"])
+    if len(item["images"]) != 1 or schema is None or suspicious_reference(item["label"]):
+        return None
+    example = build_example(item, random.Random(f"{seed}:{n}:{item['id']}"), ocr_lines, ocr_text,
+                            level=level, p_degrade=p_degrade, p_clean=p_clean,
+                            eligible=eligible(item["id"]) if eligible else None, stats=stats)
+    # `n` is part of the name: several draws of one document can share an id, and each has its own masked page
+    image_rel = f"images/{n:06d}_{safe_name(item['id'])}.png"
+    example["images"][0].save(out_dir / image_rel)
+    wrapped = schema_from_prompt(example["prompt"])
+    return {"id": item["id"], "prompt": example["prompt"], "image": image_rel,
+            "reference": example["reference"], "upright": float(example["upright"]),
+            "base_schema": json.dumps(schema),
+            "spec": json.dumps(example["spec"]), "states": json.dumps(example["states"]),
+            "tags": json.dumps(example["tags"]), "prompt_schema": json.dumps(wrapped)}
+
+
 def build_rows(items: Iterable[dict[str, Any]], out_dir: Path, ocr_lines: Callable = rapidocr_lines,
                ocr_text: Callable = rapidocr_text, level: str = "strong", p_degrade: float = 0.8,
                seed: int = 0, p_clean: float = 0.25, eligible: Callable[[str], Any] | None = None,
@@ -67,24 +95,99 @@ def build_rows(items: Iterable[dict[str, Any]], out_dir: Path, ocr_lines: Callab
     `eligible(item_id)` gives the fields that may be masked (see `eligible_anchors`); `stats` counts what the OCR
     guards did (see rl_data.build_example)."""
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
-    rows = []
-    for n, item in enumerate(items):
-        schema = schema_from_prompt(item["prompt"])
-        if len(item["images"]) != 1 or schema is None or suspicious_reference(item["label"]):
-            continue
-        example = build_example(item, random.Random(f"{seed}:{n}:{item['id']}"), ocr_lines, ocr_text,
-                                level=level, p_degrade=p_degrade, p_clean=p_clean,
-                                eligible=eligible(item["id"]) if eligible else None, stats=stats)
-        image_rel = f"images/{safe_name(item['id'])}.png"
-        example["images"][0].save(out_dir / image_rel)
-        spec = example["spec"]
-        wrapped = schema_from_prompt(example["prompt"])
-        rows.append({"id": item["id"], "prompt": example["prompt"], "image": image_rel,
-                     "reference": example["reference"], "upright": float(example["upright"]),
-                     "base_schema": json.dumps(schema),
-                     "spec": json.dumps(spec), "states": json.dumps(example["states"]),
-                     "tags": json.dumps(example["tags"]), "prompt_schema": json.dumps(wrapped)})
-    return rows
+    rows = (build_row(n, item, out_dir, ocr_lines, ocr_text, level, p_degrade, seed, p_clean, eligible, stats)
+            for n, item in enumerate(items))
+    return [row for row in rows if row is not None]
+
+
+def cached_by_page(ocr_lines: Callable, size: int = 8) -> Callable:
+    """Remembers the OCR of the last few pages: every draw of a document starts from the same original page."""
+    seen: collections.OrderedDict = collections.OrderedDict()
+
+    def lines(image: Any) -> list[dict[str, Any]]:
+        key = (image.size, hashlib.sha1(image.tobytes()).digest())
+        if key not in seen:
+            seen[key] = ocr_lines(image)
+            if len(seen) > size:
+                seen.popitem(last=False)
+        return seen[key]
+
+    return lines
+
+
+class RowBuilder:
+    """Builds the rows of a dataset by index, in this process or in a worker."""
+
+    def __init__(self, dataset: Any, out_dir: Path, options: dict[str, Any]) -> None:
+        self.dataset, self.out_dir, self.options = dataset, out_dir, options
+        records = {record["id"]: record for record in getattr(dataset, "records", [])}
+        self.eligible = lambda item_id: eligible_anchors(records.get(item_id.split("#")[0], {}))
+        self.ocr_lines = cached_by_page(rapidocr_lines)
+
+    def __call__(self, indices: list[int]) -> tuple[list[tuple[int, dict | None]], collections.Counter]:
+        stats: collections.Counter = collections.Counter()
+        rows = [(n, build_row(n, self.dataset[n], self.out_dir, self.ocr_lines, rapidocr_text,
+                              eligible=self.eligible, stats=stats, **self.options)) for n in indices]
+        return rows, stats
+
+
+_WORKER: RowBuilder | None = None
+
+
+def _start_worker(dataset: Any, out_dir: Path, options: dict, ocr: dict, counter: Any, gpus: int) -> None:
+    global _WORKER
+    import cv2
+    cv2.setNumThreads(1)                                           # the processes are the parallelism
+    with counter.get_lock():
+        number = counter.value
+        counter.value += 1
+    configure_ocr(**ocr, device_id=number % max(1, gpus))          # workers take the GPUs in turn
+    _WORKER = RowBuilder(dataset, out_dir, options)
+
+
+def _work(indices: list[int]):
+    return _WORKER(indices)
+
+
+def default_workers(device: str, gpus: int) -> int:
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return max(1, min(cpus, 2 * gpus if device == "cuda" else 8))
+
+
+def build_dataset_rows(dataset: Any, out_dir: Path, options: dict[str, Any], workers: int = 1,
+                       ocr: dict[str, Any] | None = None, gpus: int = 1,
+                       stats: collections.Counter | None = None) -> list[dict[str, Any]]:
+    """`build_rows` over a whole dataset, with `workers` processes. The draws of one document stay together, so
+    its page is read only once, and the rows come back in dataset order whatever the number of workers."""
+    stats = collections.Counter() if stats is None else stats
+    (out_dir / "images").mkdir(parents=True, exist_ok=True)
+    documents = max(1, len(getattr(dataset, "records", [])) or len(dataset))
+    groups = [group for start in range(documents) if (group := list(range(start, len(dataset), documents)))]
+    ocr = ocr or {}
+    rows: dict[int, dict] = {}
+    workers = min(workers, len(groups))                            # no idle processes for a small set
+    pool = None
+    try:
+        if workers > 1:
+            fetch_ocr_models(ocr.get("model", "small"))
+            context = multiprocessing.get_context("spawn")         # onnxruntime and CUDA do not survive a fork
+            threads = max(1, (os.cpu_count() or 1) // workers)
+            pool = context.Pool(workers, initializer=_start_worker, initargs=(
+                dataset, out_dir, options, {**ocr, "threads": threads}, context.Value("i", 0), gpus))
+            results = pool.imap_unordered(_work, groups)
+        else:
+            configure_ocr(**ocr)
+            results = map(RowBuilder(dataset, out_dir, options), groups)
+        with Progress(total=len(dataset), desc="building RL data", unit="example") as bar:
+            for built, counted in results:
+                stats.update(counted)
+                rows.update({n: row for n, row in built if row is not None})
+                bar.update(len(built))
+    finally:
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+    return [rows[n] for n in sorted(rows)]
 
 
 def write_rows(rows: list[dict[str, Any]], out_dir: Path) -> Path:
@@ -238,6 +341,7 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
         used.append(row)
     if not used:
         raise SystemExit(f"no row to evaluate ({too_long} longer than max_length)")
+    log.info("generating %d answers (%d row(s) longer than max_length left out)", len(items), too_long)
     answers = evaluator.generate(model, items, budget=max_completion_tokens)
     cut_off = evaluator.cut_off
     scored = ["" if cut else answer for answer, cut in zip(answers, cut_off)]
@@ -252,6 +356,8 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
     (out_dir / "predictions.jsonl").write_text(
         "\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n", encoding="utf-8")
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    log.info("wrote %s and predictions.jsonl: reward %.3f, valid JSON %.2f", out_dir / "metrics.json",
+             metrics["reward/total"], metrics["reward/valid_json"])
     return metrics
 
 
@@ -268,6 +374,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
     settings = parse_train_args(["--config", args.config])     # model, resolution and length limit, as in SFT
     device = dd.init_distributed()
     dtype, _ = dd.resolve_precision(settings.precision, device)
+    log.info("loading %s and the checkpoint %s on %s", settings.model_id, args.checkpoint, device)
     model = DeepSeekOCR.from_pretrained(settings.model_id, lang_trained=False, vision_trained=False,
                                         dtype=weights_dtype(settings, dtype), device_map={"": str(device)})
     model.load_adapter(args.checkpoint, token=args.hub_token, r=settings.lora_r, alpha=settings.lora_alpha)
@@ -327,11 +434,18 @@ def cmd_build(args: argparse.Namespace) -> None:
                               samples_per_document=args.samples_per_document, max_documents=args.max_documents,
                               seed=args.seed, exclude_languages=args.exclude_languages)
     out_dir = Path(args.out)
-    by_id = {record["id"]: record for record in dataset.records}
     stats: collections.Counter = collections.Counter()
-    rows = build_rows((dataset[i] for i in range(len(dataset))), out_dir, level=args.level,
-                      p_degrade=args.p_degrade, seed=args.seed, p_clean=args.p_clean, stats=stats,
-                      eligible=lambda item_id: eligible_anchors(by_id.get(item_id.split("#")[0], {})))
+    gpus = 1
+    if args.ocr_device == "cuda":
+        import torch
+        require_cuda_ocr()
+        gpus = max(1, torch.cuda.device_count())
+    workers = args.workers or default_workers(args.ocr_device, gpus)
+    log.info("building with %d process(es), OCR model %s on %s", workers, args.ocr_model, args.ocr_device)
+    rows = build_dataset_rows(dataset, out_dir, {"level": args.level, "p_degrade": args.p_degrade, "seed": args.seed,
+                                                 "p_clean": args.p_clean},
+                              workers=workers, ocr={"model": args.ocr_model, "device": args.ocr_device}, gpus=gpus,
+                              stats=stats)
     path = write_rows(rows, out_dir)
     (out_dir / STATS_FILE).write_text(json.dumps(dict(stats), indent=2, sort_keys=True), encoding="utf-8")
     states = [s for r in rows for s in json.loads(r["states"]).values()]
@@ -497,6 +611,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--samples-per-document", type=int, default=4)
     b.add_argument("--max-documents", type=int, default=None)
     b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--workers", type=int, default=None,
+                   help="builder processes (default: one per CPU up to 8; with --ocr-device cuda, two per GPU)")
+    b.add_argument("--ocr-model", choices=OCR_MODELS, default="small",
+                   help="PP-OCRv6 size: tiny is faster, medium reads better; keep one choice for sets you compare")
+    b.add_argument("--ocr-device", choices=["cpu", "cuda"], default="cpu", help="cuda needs onnxruntime-gpu")
     t = sub.add_parser("train", help="GRPO with TRL (written against the docs; not run)")
     t.add_argument("--data", required=True, help="the folder `build` wrote")
     t.add_argument("--out-dir", default="checkpoints/rl")
@@ -547,8 +666,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+# the layout of RapidOCR's own lines, so the two read alike in one log
+LOG_FORMAT = "[%(levelname)s] %(asctime)s [%(name)s] %(filename)s:%(lineno)d: %(message)s"
+
+
+def setup_logging() -> None:
+    """`force`: notebook hosts configure logging before this runs, which would otherwise hide every line."""
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
+
+
 def main(argv: list[str] | None = None) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    setup_logging()
     args = parse_args(argv)
     {"build": cmd_build, "train": cmd_train, "check": cmd_check, "preview": cmd_preview,
      "eval": cmd_eval}[args.command](args)
