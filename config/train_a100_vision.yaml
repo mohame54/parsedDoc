@@ -14,6 +14,7 @@ training:
   max_steps: 600              # the old runs gained nothing after step 300: 600 more steps is a fair test; saves every 100
   gen_eval: false             # the 30-samples-per-task evaluation after the run is the real check; 2 per task is noise
   eval_every: 100             # validation loss at every save: the first sign of whether the encoder helps
+  grad_checkpointing: true    # the first run without it filled the 80 GB card (OOM): the encoder now trains in full
 
 checkpoints:
   out_dir: /checkpoints/sft_vision
