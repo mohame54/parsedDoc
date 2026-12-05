@@ -1,0 +1,21 @@
+# Experiment: continue the SFT from the step where it stopped improving (sft_step_0000300), with the vision tower trained.
+# The earlier SFT runs trained the language side only (the vision weights never moved), so this tests whether
+# reading accuracy was limited by the frozen encoder. Everything else is the same as config/train_a100.yaml, so the
+# result compares with sft_step_0000300 / 0000600 / 0001200 (language-only, same data).
+#
+#   modal run --detach modal_app.py::sft --config config/train_a100_vision.yaml --out-dir /checkpoints/sft_vision \
+#       --state-prefix vis --init-from hf://Muhammed164/parsedDoc/sft_step_0000300/adapter_state.pt
+extends: train_a100.yaml
+
+model:
+  train_vision: true          # the encoder and projector train in full (fp32 weights), next to the new LoRA
+
+training:
+  max_steps: 600              # the old runs gained nothing after step 300: 600 more steps is a fair test; saves every 100
+  gen_eval: false             # the 30-samples-per-task evaluation after the run is the real check; 2 per task is noise
+  eval_every: 100             # validation loss at every save: the first sign of whether the encoder helps
+
+checkpoints:
+  out_dir: /checkpoints/sft_vision
+  state_prefix: vis           # vis_step_0000300 ...: never mixes with the sft_step_* folders in the same Hub repo
+  init_from: hf://Muhammed164/parsedDoc/sft_step_0000300/adapter_state.pt
