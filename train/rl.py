@@ -632,9 +632,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="language codes left out, as in the SFT config (e.g. de)")
     b.add_argument("--level", choices=["soft", "strong"], default="strong", help="degradation level (train/degrade.py)")
     b.add_argument("--p-degrade", type=float, default=0.8, help="share of examples that get rotation / noise / blur")
-    b.add_argument("--p-clean", type=float, default=0.25,
+    b.add_argument("--p-clean", type=float, default=0.1,
                    help="share of examples with no field masked (the page may still be turned and degraded)")
-    b.add_argument("--samples-per-document", type=int, default=4)
+    b.add_argument("--samples-per-document", type=int, default=6)
     b.add_argument("--max-documents", type=int, default=None)
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--workers", type=int, default=None,

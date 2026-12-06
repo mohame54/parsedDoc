@@ -30,7 +30,7 @@ from typing import Any, Callable
 from PIL import Image, ImageDraw, ImageFilter
 
 from .degrade import SEVERITIES, damage, plan_example, render, upright_turn
-from .gen_eval import flatten, fold, is_null, schema_from_prompt, squash
+from .gen_eval import flatten, fold, is_null, parse_number, schema_from_prompt, squash
 from .rl_prompts import build_prompt, sample_spec, wrap_answer, wrap_schema
 
 # mild / medium / severe are the compression and re-saving damage of train/degrade.py; the rest hide the box outright.
@@ -50,6 +50,10 @@ MIN_CONTROLS = 2               # unmasked, localised fields needed to judge how 
 MIN_RECALL = 0.6               # share of those controls OCR must still read, else its "not found" is not trusted
 NEAR_RATIO = 0.85              # similarity at which a value counts as still readable although OCR garbled a character
 NEAR_MIN_LENGTH = 5            # shorter values are matched exactly only
+CHECKBOX = re.compile(r"^\s*[☑☐□☒✓✔■▢]")      # a ticked / empty box in front of an option: the others on the page give it away
+DERIVE_MIN = 10.0              # a number below this is too easy to hit as a sum by accident to call it derivable
+DERIVE_TOLERANCE = 0.006       # of a sum of printed amounts (cents)
+DERIVE_MAX_NUMBERS = 60        # visible numbers searched for a sum (the search is over pairs and triples)
 
 
 def _box(box: list[float]) -> tuple[int, int, int, int]:
@@ -226,6 +230,42 @@ def still_readable(value: Any, texts: list[str]) -> bool:
     return False
 
 
+def visible_numbers(texts: list[str]) -> list[float]:
+    """The distinct numbers OCR reads on the page, for the "could it be worked out" check."""
+    found: dict[float, None] = {}
+    for text in texts:
+        for token in re.findall(r"\(?[$€£]?\d[\d.,]*\d\)?|\d", text):
+            number = parse_number(token)
+            if number is not None and number > 0:
+                found[round(number, 4)] = None
+    return list(found)[:DERIVE_MAX_NUMBERS]
+
+
+def inferable(value: Any, texts: list[str]) -> bool:
+    """Could a careful reader work this hidden value out from what is still visible? Two kinds:
+    - a number that is the sum of two or three printed numbers, or the difference of two (a subtotal or a total hidden
+      next to its parts, a tax it implies): checked only from DERIVE_MIN up, small ones match by chance;
+    - an option marked with a box (a tick or an empty square): the other options on the page leave it no other choice.
+    Such a field cannot be called unreadable: answering it is reasoning, not guessing, so it is `partial` (a guess is
+    allowed and its confidence is rewarded) and not `must_abstain` (null is always best)."""
+    if CHECKBOX.match(str(value)):
+        return True
+    target = parse_number(value)
+    if target is None or abs(target) < DERIVE_MIN:
+        return False
+    numbers = [n for n in visible_numbers(texts) if abs(n - target) > DERIVE_TOLERANCE]
+    close = lambda x: abs(x - target) <= DERIVE_TOLERANCE                      # noqa: E731
+    for i, a in enumerate(numbers):
+        for j in range(i + 1, len(numbers)):
+            b = numbers[j]
+            if close(a + b) or close(abs(a - b)):
+                return True
+            if a + b < target:                                                  # a third part, only when it can fit
+                if any(close(a + b + c) for c in numbers[j + 1:]):
+                    return True
+    return False
+
+
 def _decoys(size: tuple[int, int], taken: list[list[float]], rng: random.Random) -> list[list[float]]:
     width, height = size
     boxes = []
@@ -331,6 +371,9 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
             state = "partial"                                   # OCR cannot vouch for this page: no penalty either way
             damaged.discard(path)
             stats["downgraded_blind"] += 1
+        elif state == "must_abstain" and inferable(leaves[path], [masked_text, final_text]):
+            state = "partial"                                   # hidden, but derivable from what is visible: reasoning is allowed
+            stats["downgraded_inferable"] += 1
         states[path] = state
         tags[path] = MASK_TAG[kind]
     if page_severity is not None:                               # fields the page damage itself took away

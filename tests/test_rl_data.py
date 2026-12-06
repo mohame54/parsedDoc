@@ -303,3 +303,42 @@ def test_the_mask_shares_cover_every_mask():
     drawn = collections.Counter(_pick_mask(rng) for _ in range(4000))
     assert drawn["mild"] > drawn["severe"] > drawn["bar"] > 0
 
+
+
+def test_a_hidden_total_that_the_visible_amounts_add_up_to_is_inferable():
+    from train.rl_data import inferable, visible_numbers
+    page_text = "SUB-TOTAL  TAX $3,251.89  AMOUNT $36641.00  TIP 5.00"
+    assert 36641.0 in visible_numbers([page_text]) and 3251.89 in visible_numbers([page_text])
+    assert inferable("39892.89", [page_text])                        # 36641.00 + 3251.89
+    assert inferable("33389.11", [page_text])                        # 36641.00 - 3251.89
+    assert inferable("39897.89", [page_text])                        # a sum of three parts
+    assert not inferable("39892.77", [page_text])                    # not any combination of what is printed
+    assert not inferable("6", ["1 2 3 4 5 6"])                       # small numbers are hit by chance: never derivable
+    assert not inferable("Ana Lopez", [page_text])
+
+
+def test_an_option_with_a_box_is_inferable_but_plain_text_is_not():
+    from train.rl_data import inferable
+    assert inferable("☑winter semester", [""]) and inferable("□ intermediate (b1, b2)", [""])
+    assert not inferable("winter semester", [""])
+
+
+def test_a_hidden_field_that_can_be_worked_out_is_partial_not_must_abstain(monkeypatch):
+    import train.rl_data as rl_data
+    _only(monkeypatch, "bar")
+    monkeypatch.setattr(rl_data, "localise", lambda needles, lines, stats=None: {p: [20, 20, 160, 44] for p in needles})
+    visible = "Ana Lopez 2017-06-30 7.0 3.1"                          # nothing visible adds up to the hidden total 12.5
+    big = dict(REF, total=1012.5)
+    parts = "Ana Lopez 2017-06-30 1000.0 12.5"
+    seen = {}
+    for label, reference, text in (("derivable", big, parts), ("not", REF, visible)):
+        for seed in range(100):
+            stats = collections.Counter()
+            item = base(label=json.dumps(reference))
+            ex = build_example(item, random.Random(seed), text_lines, lambda image, t=text: t.replace("1012.5", ""),
+                               level="off", p_degrade=0.0, p_clean=0.0, stats=stats)
+            if stats["masked"] == 1 and ex["states"].get("total", "answerable") != "answerable":   # the two others stay controls
+                seen[label] = (ex["states"]["total"], stats["downgraded_inferable"])
+                break
+    assert seen["derivable"] == ("partial", 1)                       # 1000.0 + 12.5 = 1012.5
+    assert seen["not"] == ("must_abstain", 0)                        # unknowable: the page holds no parts of it
