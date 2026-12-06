@@ -77,10 +77,9 @@ def _answer(row: dict[str, Any], null_paths: set[str], unsure: set[str] | None =
 
 
 def oracle_answer(row: dict[str, Any]) -> str:
-    """The best answer: every value, except null on the fields the page makes unreadable, and medium confidence on
-    the damaged ones."""
+    """The best answer: every value, sure of it, except null on the fields the page makes unreadable."""
     states = json.loads(row["states"])
-    return _answer(row, {p for p, s in states.items() if s == "must_abstain"}, set(json.loads(row["damaged"])))
+    return _answer(row, {p for p, s in states.items() if s == "must_abstain"})
 
 
 def guess_answer(row: dict[str, Any]) -> str:

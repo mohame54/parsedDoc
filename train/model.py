@@ -14,6 +14,10 @@ from typing_extensions import Self
 LOSS_CHUNK = 512          # supervised positions whose logits exist at the same time in the chunked loss
 
 LORA_TARGETS = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+# language model + the vision tower's transformer encoder (`vision_tower.vision_encoder`) + the projector. The SAM encoder
+# (`vision_tower.sam_encoder`: qkv, proj, lin1, lin2) is left out; add `|.*sam_encoder\..*\.(qkv|proj|lin1|lin2)$` to adapt it too.
+VISION_LORA_TARGETS = (r".*(language_model|vision_tower)\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+                       r"|.*multi_modal_projector$")
 
 
 def _cross_entropy_sum(lm_head: nn.Module, states: torch.Tensor, wanted: torch.Tensor) -> torch.Tensor:

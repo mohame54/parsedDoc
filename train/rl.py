@@ -411,10 +411,11 @@ def load_wrapper(args: argparse.Namespace, dtype: Any):
     and a NEW LoRA (--lora-r/--lora-alpha) is attached for this stage; `--same-adapter` instead keeps training the
     same adapter, which needs the same --lora-r as the checkpoint."""
     from .hub import resolve_resume
-    from .model import DeepSeekOCR, parse_targets
+    from .model import VISION_LORA_TARGETS, DeepSeekOCR, parse_targets
 
     wrapper = DeepSeekOCR.from_pretrained(args.model_id, lang_trained=False, vision_trained=False, dtype=dtype)
-    new = {} if args.lora_targets is None else {"target_modules": parse_targets(args.lora_targets)}
+    targets = args.lora_targets if args.lora_targets is not None else VISION_LORA_TARGETS if args.train_vision else None
+    new = {} if targets is None else {"target_modules": parse_targets(targets)}
     if args.sft_checkpoint and not args.same_adapter:
         old = args.init_lora_targets
         wrapper.continue_from(args.sft_checkpoint, r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
@@ -424,7 +425,8 @@ def load_wrapper(args: argparse.Namespace, dtype: Any):
         wrapper.add_lora(r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout, **new)
         if args.sft_checkpoint:
             wrapper.load_checkpoint(resolve_resume(args.sft_checkpoint, args.hub_token), map_location="cpu")
-    wrapper.apply_training(lang_trained=True, vision_trained=False)      # RL trains the language adapter only
+    # the language adapter, and with --train-vision the vision adapters too (only the adapters train, never the base weights)
+    wrapper.apply_training(lang_trained=True, vision_trained=args.train_vision)
     return wrapper
 
 
@@ -576,6 +578,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         "gradient_accumulation_steps": args.grad_accum, "max_steps": trl_max_steps(args),
         "num_train_epochs": args.epochs if args.epochs else 1.0, "bf16": args.precision == "bf16",
         "logging_steps": 1, "save_steps": args.save_steps, "report_to": ["tensorboard"],
+        "mask_truncated_completions": True,        # TRL: an answer cut off at the limit is not trained on (DAPO overlong filter)
         "remove_unused_columns": False, "seed": args.seed}))
     trainer = GRPOTrainer(model=wrapper.model, reward_funcs=[tracker], args=config, train_dataset=dataset,
                           processing_class=processor, callbacks=[make_trainer_callback(recorder)])   # TRL: constructor
@@ -598,8 +601,13 @@ def _model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--lora-r", type=int, default=16, help="rank of the LoRA of THIS stage")
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
+    p.add_argument("--train-vision", action="store_true",
+                   help="also train the vision side: a new LoRA on the vision tower's transformer encoder and the projector "
+                        "(model.VISION_LORA_TARGETS, unless --lora-targets says otherwise). The SFT checkpoint may be "
+                        "language-only: it is merged first, then the new adapters start from zero")
     p.add_argument("--lora-targets", default=None,
-                   help="regex or comma-separated module names for THIS stage's LoRA (default: the language model's projections)")
+                   help="regex or comma-separated module names for THIS stage's LoRA (default: the language model's "
+                        "projections, or those plus the vision encoder and projector with --train-vision)")
     p.add_argument("--init-lora-r", type=int, default=None,
                    help="the earlier adapter's rank, only for checkpoints that predate recording it")
     p.add_argument("--init-lora-alpha", type=int, default=None, help="its alpha (old checkpoints only)")
@@ -640,8 +648,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _model_args(t)
     t.add_argument("--num-generations", type=int, default=8, help="completions sampled per prompt (the GRPO group)")
     t.add_argument("--max-completion-tokens", type=int, default=1536)
-    t.add_argument("--lr", type=float, default=5e-6)
-    t.add_argument("--beta", type=float, default=0.0, help="KL weight to the SFT model; 0 drops the reference model")
+    t.add_argument("--lr", type=float, default=1e-5,
+                   help="LoRA wants about 10x the full fine-tuning rate (1e-5 in the TRL LoRA-without-regret RL example); sweep 1e-5 / 2e-5 / 5e-5")
+    t.add_argument("--beta", type=float, default=0.02,
+                   help="KL weight to the SFT model (the merged SFT adapter is the reference); 0 drops the reference model "
+                        "and its memory, then watch the drift metrics instead")
     t.add_argument("--loss-type", default="dapo")
     t.add_argument("--batch-size", type=int, default=8, help="per device; TRL needs it to fit the generation group")
     t.add_argument("--grad-accum", type=int, default=2)

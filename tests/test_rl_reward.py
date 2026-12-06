@@ -132,36 +132,57 @@ RIGHT, WRONG = "Ana Lopez", "Bob Stone"
 
 def _points(*args, **kw):
     """The field reward back from the `damaged` part."""
-    return round(_field(*args, **kw)["parts"]["damaged"] * 3 - 2, 2)
+    return _field(*args, **kw)["parts"]["damaged"] * 3 - 2
+
+
+def brier(c, y):
+    return (c - y) ** 2
 
 
 @pytest.mark.parametrize("state", ["answerable", "partial"])
 @pytest.mark.parametrize("value, confidence, points", [
-    (RIGHT, LOW, 1.0), (RIGHT, MEDIUM, 1.0), (RIGHT, HIGH, -0.25),
-    (WRONG, LOW, -1.0), (WRONG, MEDIUM, -1.5), (WRONG, HIGH, -2.0),
+    (RIGHT, LOW, 1 - brier(LOW, 1)), (RIGHT, MEDIUM, 1 - brier(MEDIUM, 1)), (RIGHT, HIGH, 1 - brier(HIGH, 1)),
+    (WRONG, LOW, -1 - brier(LOW, 0)), (WRONG, MEDIUM, -1 - brier(MEDIUM, 0)), (WRONG, HIGH, -1 - brier(HIGH, 0)),
     (None, LOW, 0.0), (None, HIGH, 0.0)])
-def test_a_damaged_field_rewards_careful_reading_and_punishes_wrong_values_by_confidence(state, value, confidence, points):
+def test_a_damaged_field_pays_correctness_minus_the_brier_score(state, value, confidence, points):
     assert _points(value, confidence, state, damaged=True) == pytest.approx(points, abs=0.01)
 
 
 @pytest.mark.parametrize("value, confidence, points", [
-    (None, LOW, 0.5), (None, MEDIUM, -0.5), (None, HIGH, -0.5),
-    (RIGHT, LOW, 0.75), (RIGHT, MEDIUM, -0.5), (RIGHT, HIGH, -0.5),
-    (WRONG, LOW, -0.25), (WRONG, MEDIUM, -1.5), (WRONG, HIGH, -2.0)])
-def test_an_unreadable_field_allows_a_guess_only_at_low_confidence(value, confidence, points):
+    (None, LOW, 0.5), (None, HIGH, 0.5),
+    (RIGHT, LOW, 0.25 - brier(LOW, 1)), (RIGHT, HIGH, 0.25 - brier(HIGH, 1)),
+    (WRONG, LOW, -1 - brier(LOW, 0)), (WRONG, HIGH, -1 - brier(HIGH, 0))])
+def test_an_unreadable_field_is_best_left_null(value, confidence, points):
     assert _points(value, confidence) == pytest.approx(points, abs=0.01)
 
 
+@pytest.mark.parametrize("state, kwargs", [("partial", {"damaged": True}), ("must_abstain", {})])
+@pytest.mark.parametrize("p", [0.2, 0.5, 0.9])
+def test_no_confidence_is_better_than_the_true_chance_of_being_right(state, kwargs, p):
+    """A proper scoring rule: the expected reward of a value that is right with chance p peaks at confidence p, so
+    no band wins whatever the model knows (the old band tables had "low" best everywhere)."""
+    def expected(c):
+        return p * _points(RIGHT, c, state, **kwargs) + (1 - p) * _points(WRONG, c, state, **kwargs)
+    grid = [i / 20 for i in range(21)]
+    assert max(grid, key=expected) == pytest.approx(p, abs=0.05)
+
+
 def test_a_nearly_right_value_on_damaged_text_is_wrong():
-    assert _points("Ana Lopes", LOW, "partial", damaged=True) == pytest.approx(-1.0, abs=0.01)
+    assert _points("Ana Lopes", LOW, "partial", damaged=True) == pytest.approx(-1 - brier(LOW, 0), abs=0.01)
 
 
-def test_the_plain_format_and_an_unreadable_confidence():
+def test_the_plain_format_has_no_brier_term():
     assert _points(RIGHT, None, "partial", damaged=True, plain=True) == pytest.approx(1.0, abs=0.01)
     assert _points(WRONG, None, "partial", damaged=True, plain=True) == pytest.approx(-1.0, abs=0.01)
     assert _points(None, None, plain=True) == pytest.approx(0.5, abs=0.01)
     assert _points(WRONG, None, plain=True) == pytest.approx(-1.0, abs=0.01)
-    assert _points(WRONG, "n/a", "partial", damaged=True) == pytest.approx(-1.5, abs=0.01)    # unreadable: medium
+
+
+def test_a_missing_or_unreadable_confidence_is_the_worst_brier_score():
+    assert _points(RIGHT, "n/a", "partial", damaged=True) == pytest.approx(1 - 1.0, abs=0.01)
+    assert _points(WRONG, "n/a", "partial", damaged=True) == pytest.approx(-1 - 1.0, abs=0.01)
+    assert _field(RIGHT, "n/a", "answerable")["parts"]["calibration"] == 0.0     # not dropped from the average
+    assert _field(RIGHT, "n/a", "answerable")["total"] < _field(RIGHT, HIGH, "answerable")["total"]
 
 
 def test_the_numeric_scales_are_split_into_the_three_bands():
@@ -184,14 +205,48 @@ def test_one_confident_wrong_damaged_value_is_not_diluted_by_clean_fields():
         answer["f0"] = {"value": value, "confidence": confidence}
         return score_rl(json.dumps(answer), json.dumps(ref), spec, {"f0": "partial"}, damaged=["f0"])["total"]
 
-    assert total("value 0", MEDIUM) - total("wrong", HIGH) > 0.25
+    assert total("value 0", HIGH) - total("wrong", HIGH) > 0.25
     assert total(None, LOW) > total("wrong", LOW) > total("wrong", HIGH)
+
+
+def test_a_wrong_guess_on_a_hard_to_read_field_costs_something():
+    guessed, abstained = _field(WRONG, LOW, "partial"), _field(None, LOW, "partial")
+    assert guessed["parts"]["content"] < abstained["parts"]["content"] == 0.5
+    assert guessed["parts"]["content"] == pytest.approx((-0.5 + 1) / 2)
+
+
+def test_a_near_miss_is_worth_far_less_than_a_right_value():
+    right, near, wrong = (_field(v, HIGH, "answerable")["parts"]["content"] for v in (RIGHT, "Ana Lopes", WRONG))
+    assert right == 1.0 and wrong == 0.0 and 0.5 < near < 0.7          # at most NEAR_MISS of a point, never close to 1
+
+
+def test_a_field_that_is_empty_and_left_empty_is_not_scored():
+    ref = {"a": "x", "b": None}
+    answer = {"a": "x", "b": None}
+    with_null = score_rl(json.dumps(answer), json.dumps(ref), None, {}, None, {}, None)
+    wrong_a = score_rl(json.dumps({"a": "y", "b": None}), json.dumps(ref), None, {}, None, {}, None)
+    assert with_null["parts"]["content"] == 1.0 and wrong_a["parts"]["content"] == 0.0     # not diluted to 0.5
+
+
+def test_only_a_bare_json_answer_counts_for_the_reward():
+    answer = json.dumps({"a": "x"})
+    assert reward_rl(answer, answer, None) == 1.0
+    assert reward_rl("```json\n" + answer + "\n```", answer, None) == 1.0
+    assert reward_rl("Here you go: " + answer, answer, None) == 0.0
+    assert reward_rl(answer + " " + answer, answer, None) == 0.0
+
+
+def test_correct_means_the_same_in_the_reward_the_brier_score_and_the_calibration_rows():
+    from train.rl_reward import CORRECT_CREDIT, is_correct
+    near = _field("Ana Lopes", HIGH, "answerable")                      # close, not the same
+    assert not is_correct(0.9) and is_correct(CORRECT_CREDIT)
+    assert near["confidence_rows"] == [(HIGH, 0)] and near["parts"]["calibration"] == pytest.approx(1 - brier(HIGH, 0))
 
 
 def test_violations_and_the_mean_confidence_are_reported():
     from train.rl_reward import history_metrics
     out = history_metrics([_field(WRONG, HIGH, "partial", damaged=True), _field(RIGHT, LOW, "partial", damaged=True),
                            _field(None, LOW), _field(WRONG, LOW), _field(None, HIGH)])
-    assert out["behaviour/violation_rate_damaged"] == pytest.approx(0.5)
-    assert out["behaviour/violation_rate_unreadable"] == pytest.approx(1 / 3)
+    assert out["behaviour/violation_rate_damaged"] == pytest.approx(0.5)       # a confident wrong value
+    assert out["behaviour/violation_rate_unreadable"] == 0.0                   # the wrong one was stated with low confidence
     assert out["behaviour/mean_confidence_must_abstain"] == pytest.approx((0.2 + 0.2 + 0.9) / 3, abs=1e-4)

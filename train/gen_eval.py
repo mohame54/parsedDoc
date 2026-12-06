@@ -53,14 +53,16 @@ def normalise(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
 
-def extract_json(text: str) -> Any | None:
-    """The first JSON value in a model answer, also when it is wrapped in a code fence or has text around it."""
+def extract_json(text: str, strict: bool = False) -> Any | None:
+    """The first JSON value in a model answer, also when it is wrapped in a code fence or has text around it.
+    `strict` (the RL reward) accepts only a bare JSON value, with or without a code fence."""
     text = text.strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
     try:
         return json.loads(text)
     except ValueError:
-        pass
+        if strict:
+            return None
     for opener, closer in (("{", "}"), ("[", "]")):
         start, end = text.find(opener), text.rfind(closer)
         if start != -1 and end > start:

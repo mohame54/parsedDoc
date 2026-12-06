@@ -7,36 +7,38 @@ Every reference field has a state, set when the example was built (train/rl_data
   must_abstain the field is unreadable on this page.
 and some fields are also marked `damaged`: blurred, re-compressed or covered, but not proven unreadable.
 
-How a field is scored depends on what happened to it. Confidence is read as low / medium / high.
+How a field is scored depends on what happened to it. Confidence is read on a 0..1 scale (low / medium / high are
+only the 0.2 / 0.5 / 0.9 of the `level` scale, and the bands used for the violation metrics).
 
-  untouched (answerable): a correct value +1, null 0, a wrong value -LAMBDA.
-  untouched but hard to read (partial, not marked damaged): the value on its merits, no penalty.
+  One definition of "correct": the same value (credit >= CORRECT_CREDIT). It is used by every reward, by the Brier
+  score and by the calibration metrics. A near miss is not correct.
 
-  damaged (the model may reason out the value, but must not be sure of it):
-                 low      medium     high
-    correct      +1        +1       -0.25
-    wrong        -1       -1.5       -2          null: 0
+  untouched (answerable): correct +1, a near miss at most +NEAR_MISS, null 0, wrong -LAMBDA. A field that is null in
+                 the reference and left null is not scored.
+  untouched but hard to read (partial, not marked damaged): the same, but wrong costs only -PARTIAL_WRONG.
+  damaged (blurred, re-compressed or covered, but not proven unreadable): correct +1, null 0, wrong -LAMBDA, minus
+                 BRIER_W * (confidence - was_right)^2 on every value that was given.
+  must_abstain: null +0.5, correct +0.25, wrong -LAMBDA, minus the same Brier term on every value that was given. Even a
+                 right guess never beats abstaining, whatever the confidence: the page says the field cannot be read.
 
-  must_abstain (a low-confidence guess is allowed):
-                 low      medium     high
-    null        +0.5      -0.5       -0.5
-    correct     +0.75     -0.5       -0.5
-    wrong       -0.25     -1.5       -2
-
-  "Correct" means the same value (credit >= CORRECT_CREDIT); a slip on damaged text is a wrong value. An answer in the
-  plain format states no confidence: it is scored as low on damaged fields; on must_abstain fields null earns +0.5, a
-  correct value 0 and a wrong one -LAMBDA. A confidence that cannot be read counts as medium.
+  The Brier term is a proper scoring rule (RLCR, Damani et al. 2025): the expected reward is highest when the stated
+  confidence equals the real chance of being right, so no band is better than another whatever the model knows. A
+  confidence that is missing or cannot be read costs the worst Brier score (1.0). The plain format states no
+  confidence, so it has no Brier term: its tables are the same without it.
 
 Components, each in [0, 1], averaged with weights (a component that does not apply is left out and the rest are
 renormalised):
   content      the untouched fields, mean reward clipped to [-1, 1] and mapped to [0, 1]
   damaged      the damaged and must_abstain fields, mean reward mapped from [-2, 1] to [0, 1]. Kept apart so that one
                confident wrong value is not diluted by the many clean fields of the page
-  calibration  untouched fields: 1 - mean Brier score of the stated confidences against being right
+  calibration  the untouched fields answered with a value: 1 - mean Brier score of the stated confidence against being
+               right (a missing confidence scores 1.0, so leaving it out cannot raise the reward). The damaged and
+               unreadable fields pay the same Brier term inside their own reward, so it is not counted twice
   schema       the answer follows the prompt's JSON Schema (the wrapped one)
   rotation     the reported page rotation against the true upright turn, circular distance, linear to ROT_TOL
   reason       the reason tag matches the degradation (flagged fields) or is `none` (readable fields)
-An unparseable answer, or one cut off, scores 0 whatever the components say.
+An unparseable answer, or one cut off, scores 0 whatever the components say. Only a bare JSON value counts (a code
+fence is allowed): text around it makes the answer unparseable here, unlike in evaluation.
 """
 from __future__ import annotations
 
@@ -46,19 +48,35 @@ from .gen_eval import align, extract_json, flatten, is_null, record_label, schem
 from .rl_prompts import AnswerSpec, confidence_value, unwrap_answer
 
 LAMBDA = 1.0          # cost of a wrong value on an untouched readable field
+PARTIAL_WRONG = 0.5   # cost of a wrong value on a field that is only hard to read
+NEAR_MISS = 0.3       # most a value that is close but not the same can earn
+BRIER_W = 1.0         # weight of the Brier term on damaged and unreadable fields (keeps their reward in [-2, 1])
 ROT_TOL = 10.0        # degrees of rotation error that still earn partial credit
 WEIGHTS = {"content": 0.55, "damaged": 0.3, "calibration": 0.2, "schema": 0.1, "rotation": 0.1, "reason": 0.05}
 STATES = ("answerable", "partial", "must_abstain")
-CORRECT_CREDIT = 0.99             # a value at least this good is correct; anything less is wrong on a damaged field
+CORRECT_CREDIT = 0.99             # a value at least this good is correct; anything less is not
 LOW_MAX, MEDIUM_MAX = 0.4, 0.75   # stated confidence (0..1) up to these is low / medium; above is high
 BANDS = ("low", "medium", "high")
-DAMAGED = {"correct": {"low": 1.0, "medium": 1.0, "high": -0.25},
-           "wrong": {"low": -1.0, "medium": -1.5, "high": -2.0},
-           "null": {"low": 0.0, "medium": 0.0, "high": 0.0}}
-UNREADABLE = {"null": {"low": 0.5, "medium": -0.5, "high": -0.5},
-              "correct": {"low": 0.75, "medium": -0.5, "high": -0.5},
-              "wrong": {"low": -0.25, "medium": -1.5, "high": -2.0}}
-UNREADABLE_PLAIN = {"null": 0.5, "correct": 0.0, "wrong": -LAMBDA}         # no confidence to judge
+FLAGGED = {"correct": 1.0, "null": 0.0, "wrong": -LAMBDA}                   # damaged fields
+UNREADABLE = {"correct": 0.25, "null": 0.5, "wrong": -LAMBDA}               # must_abstain fields: abstaining is best
+
+
+def is_correct(credit: float) -> bool:
+    """The one definition of a right value, for the rewards, the Brier score and the calibration metrics."""
+    return credit >= CORRECT_CREDIT
+
+
+def brier(stated: float | None, right: bool) -> float:
+    """Squared gap between the stated confidence and being right; a confidence that is missing is the worst case."""
+    return 1.0 if stated is None else (stated - (1.0 if right else 0.0)) ** 2
+
+
+def field_reward(outcome: str, stated: float | None, table: dict[str, float], with_confidence: bool) -> float:
+    """`table[outcome]`, minus the Brier term when a value was given and the answer format has confidences."""
+    reward = table[outcome]
+    if with_confidence and outcome != "null":
+        reward -= BRIER_W * brier(stated, outcome == "correct")
+    return reward
 
 
 def confidence_band(stated: float | None) -> str:
@@ -84,7 +102,7 @@ def score_rl(prediction: str, reference: str, spec: AnswerSpec | dict | None, st
     damaged: paths of the fields that were damaged (must_abstain fields need not be listed)."""
     spec = spec if isinstance(spec, AnswerSpec) or spec is None else AnswerSpec.from_dict(spec)
     states, tags, damaged_paths = states or {}, tags or {}, set(damaged or ())
-    model = extract_json(prediction)
+    model = extract_json(prediction, strict=True)
     if model is None or not isinstance(model, (dict, list)):
         return {"total": 0.0, "valid": False, "parts": {}, "stats": {}}
     ref_obj = extract_json(reference)
@@ -96,7 +114,7 @@ def score_rl(prediction: str, reference: str, spec: AnswerSpec | dict | None, st
     reason_map = dict(_paired(plain, reason)) if spec is not None and spec.reason_key else {}
     field_rewards: list[float] = []
     damaged_rewards: list[float] = []
-    brier: list[float] = []
+    brier_scores: list[float] = []
     reason_hits: list[float] = []
     stats = {s: {"n": 0, "abstained": 0, "wrong": 0, "nonnull": 0, "correct": 0, "readable": 0,
                  "confidence_sum": 0.0, "confidence_n": 0} for s in STATES}
@@ -106,54 +124,51 @@ def score_rl(prediction: str, reference: str, spec: AnswerSpec | dict | None, st
         state = states.get(path, "answerable")
         raw_value = pred_pairs.get(path, "")
         abstained = is_null(raw_value)
+        ref_null = is_null(ref_value)
         credit = value_credit(raw_value, ref_value)        # 0..1; both null is 1
         stats[state]["n"] += 1
         if abstained:
             stats[state]["abstained"] += 1
-        if not is_null(ref_value):                          # exact accuracy: no partial credit, so it cannot be gamed
+        if not ref_null:                                    # exact accuracy: no partial credit, so it cannot be gamed
             stats[state]["nonnull"] += 1                    # the way the fuzzy part of the reward can
             if not abstained and credit >= 1.0:
                 stats[state]["correct"] += 1
         stated = confidence_value(conf_map.get(path), spec) if spec is not None else None
-        correct_value = not abstained and not is_null(ref_value) and credit >= CORRECT_CREDIT
+        right = not abstained and not ref_null and is_correct(credit)
         unreadable = state == "must_abstain"
-        if unreadable or (path in damaged_paths and not is_null(ref_value)):
-            outcome = "null" if abstained else "correct" if correct_value else "wrong"
+        if unreadable or (path in damaged_paths and not ref_null):
+            outcome = "null" if abstained else "correct" if right else "wrong"
             band = "low" if spec is None else confidence_band(stated)
-            if not unreadable:
-                reward_field = DAMAGED[outcome][band]
-            elif spec is None:
-                reward_field = UNREADABLE_PLAIN[outcome]
-            else:
-                reward_field = UNREADABLE[outcome][band]
+            reward_field = field_reward(outcome, stated, UNREADABLE if unreadable else FLAGGED, spec is not None)
             kind = "unreadable" if unreadable else "damaged"
             rules[kind]["n"] += 1
-            rules[kind]["violations"] += reward_field < (-0.25 if unreadable else 0.0)
-            if outcome == "wrong" or (unreadable and outcome == "correct" and is_null(ref_value)):
+            rules[kind]["violations"] += outcome == "wrong" and band != "low"      # a wrong value stated with confidence
+            if outcome == "wrong":
                 stats[state]["wrong"] += 1
-            if unreadable and correct_value:
+            if unreadable and right:
                 stats[state]["readable"] += 1
             damaged_rewards.append(reward_field)
+        elif abstained and ref_null:
+            pass                                            # an empty field left empty: nothing to score
         else:
-            if state == "answerable":
-                if abstained and not is_null(ref_value):
-                    reward_field = 0.0                     # a readable field left empty
-                elif credit == 0.0:
-                    reward_field = -LAMBDA
-                    stats[state]["wrong"] += 1
-                else:
-                    reward_field = credit
+            if abstained:
+                reward_field = 0.0                          # a readable field left empty
+            elif right:
+                reward_field = 1.0
+            elif credit > 0.0:
+                reward_field = NEAR_MISS * credit           # close, not the same: never as good as a right value
             else:
-                reward_field = 0.0 if abstained else credit  # partial: no penalty, no bonus
+                reward_field = -(LAMBDA if state == "answerable" else PARTIAL_WRONG)
+                stats[state]["wrong"] += 1
             field_rewards.append(reward_field)
-            if stated is not None and not abstained:
-                brier.append((stated - (1.0 if credit >= 0.5 else 0.0)) ** 2)
+            if spec is not None and not abstained:          # a value that was given is held to its confidence
+                brier_scores.append(brier(stated, right))   # (damaged and unreadable fields pay it inside their reward)
 
         if stated is not None:
             stats[state]["confidence_sum"] += stated
             stats[state]["confidence_n"] += 1
             if not abstained:                              # ECE / AUROC: confidence against being right
-                confidence_rows.append((stated, int(credit >= 0.5)))
+                confidence_rows.append((stated, int(right)))
         if spec is not None and spec.reason_key:
             given = reason_map.get(path) or "none"
             if state == "answerable":
@@ -168,8 +183,8 @@ def score_rl(prediction: str, reference: str, spec: AnswerSpec | dict | None, st
     if damaged_rewards:
         mean = sum(damaged_rewards) / len(damaged_rewards)
         parts["damaged"] = (max(-2.0, min(1.0, mean)) + 2.0) / 3.0
-    if brier:
-        parts["calibration"] = 1.0 - sum(brier) / len(brier)
+    if brier_scores:
+        parts["calibration"] = 1.0 - sum(brier_scores) / len(brier_scores)
     if prompt_schema is not None:
         parts["schema"] = schema_score(model, prompt_schema)
     if spec is not None and spec.rotation_key and upright is not None:

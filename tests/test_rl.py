@@ -438,3 +438,77 @@ def test_the_build_options_default_to_the_cpu_and_the_small_model():
     args = rl.parse_args(["build", "--root", "x", "--out", "y"])
     assert (args.workers, args.ocr_model, args.ocr_device) == (None, "small", "cpu")
     assert rl.default_workers("cuda", 2) <= 4
+
+
+def _vision_wrapper(monkeypatch, tmp_path, *flags):
+    """load_wrapper on the toy model with a language-only SFT checkpoint behind it."""
+    import copy
+
+    import torch
+
+    from tests.test_continue_lora import Inner, _randomise_adapter, _wrapper
+    from train import rl
+    from train.model import DeepSeekOCR
+
+    torch.manual_seed(0)
+    base = Inner()
+    sft = _wrapper(base)
+    sft.add_lora(r=2, alpha=4, dropout=0.0, target_modules=[r"proj"])
+    _randomise_adapter(sft)
+    ckpt = tmp_path / "sft.pt"
+    sft.save_checkpoint(ckpt, step=9, model_state=sft.trainable_state_dict())
+    monkeypatch.setattr(DeepSeekOCR, "from_pretrained", classmethod(lambda cls, *a, **k: cls(copy.deepcopy(base))))
+    args = rl.parse_args(["train", "--data", "d", "--sft-checkpoint", str(ckpt), "--lora-r", "4", "--lora-alpha", "8",
+                          *flags])
+    return rl.load_wrapper(args, torch.float32), args
+
+
+def test_train_vision_gives_the_vision_side_its_own_trainable_adapter(monkeypatch, tmp_path):
+    import torch
+    targets = r".*(language_model\.proj|multi_modal_projector)$"
+    wrapper, args = _vision_wrapper(monkeypatch, tmp_path, "--lora-targets", targets, "--train-vision")
+    assert args.train_vision and wrapper.vision_trained and wrapper.lang_trained
+    trainable = {n for n, p in wrapper.named_parameters() if p.requires_grad}
+    assert any("multi_modal_projector" in n and "lora_" in n for n in trainable)        # the vision adapter trains
+    assert any("language_model" in n and "lora_" in n for n in trainable)
+    assert all("lora_" in n or "view_separator" in n for n in trainable)                # never the base weights
+    with torch.no_grad():                                                                # starts exactly at the SFT model
+        assert all(p.abs().sum() == 0 for n, p in wrapper.named_parameters()
+                   if "multi_modal_projector" in n and "lora_B" in n)
+
+
+def test_without_train_vision_the_vision_side_stays_frozen(monkeypatch, tmp_path):
+    wrapper, args = _vision_wrapper(monkeypatch, tmp_path, "--lora-targets", r".*language_model\.proj$")
+    assert not args.train_vision and not wrapper.vision_trained
+    assert not any(p.requires_grad for n, p in wrapper.named_parameters() if "multi_modal_projector" in n
+                   or "vision_tower" in n or "view_separator" in n)
+
+
+def test_train_vision_defaults_to_language_plus_vision_targets(monkeypatch, tmp_path):
+    from train.model import VISION_LORA_TARGETS, DeepSeekOCR
+    seen = []
+    real = DeepSeekOCR.add_lora
+    monkeypatch.setattr(DeepSeekOCR, "add_lora", lambda self, **kw: (seen.append(kw.get("target_modules")), real(self, **{**kw, "target_modules": ["proj"]}))[1])
+    _vision_wrapper(monkeypatch, tmp_path, "--train-vision")
+    assert seen[-1] == VISION_LORA_TARGETS                       # the stage's own adapter (the merged one used its own)
+
+
+def test_the_vision_lora_regex_matches_the_vision_encoder_and_projector_but_not_the_sam_encoder():
+    import collections
+    import re
+
+    import torch
+    from transformers import DeepseekOcr2Config
+    from transformers.models.deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2VisionModel
+
+    from train.model import LORA_TARGETS, VISION_LORA_TARGETS
+    with torch.device("meta"):
+        tower = DeepseekOcr2VisionModel(DeepseekOcr2Config().vision_config)
+    names = ["model.vision_tower." + n for n, m in tower.named_modules() if isinstance(m, torch.nn.Linear)]
+    names += ["model.multi_modal_projector", "model.language_model.layers.0.self_attn.q_proj", "lm_head"]
+    hit = [n for n in names if re.fullmatch(VISION_LORA_TARGETS, n)]
+    assert not [n for n in names if re.fullmatch(LORA_TARGETS, n) and n not in hit]      # a superset of the language targets
+    assert "model.multi_modal_projector" in hit and "model.language_model.layers.0.self_attn.q_proj" in hit
+    assert not any("sam_encoder" in n for n in hit) and "lm_head" not in hit
+    assert {n.split(".")[-1] for n in hit if "vision_encoder" in n} == {"q_proj", "k_proj", "v_proj", "o_proj",
+                                                                        "gate_proj", "up_proj", "down_proj"}
