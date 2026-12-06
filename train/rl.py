@@ -344,8 +344,22 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
     if not used:
         raise SystemExit(f"no row to evaluate ({too_long} longer than max_length)")
     log.info("generating %d answers (%d row(s) longer than max_length left out)", len(items), too_long)
-    answers = evaluator.generate(model, items, budget=max_completion_tokens)
-    cut_off = evaluator.cut_off
+    from . import distributed as dd
+    share = list(range(dd.rank(), len(items), dd.world_size()))      # under torchrun every GPU takes every n-th example
+    mine = evaluator.generate(model, [items[i] for i in share], budget=max_completion_tokens) if share else []
+    mine_cut = list(evaluator.cut_off) if share else []
+    if dd.is_dist():
+        import torch.distributed as torch_dist
+        gathered: list[Any] = [None] * dd.world_size()
+        torch_dist.all_gather_object(gathered, (share, mine, mine_cut))
+        answers, cut_off = [""] * len(items), [False] * len(items)
+        for indices, texts, cuts in gathered:
+            for i, text, cut in zip(indices, texts, cuts):
+                answers[i], cut_off[i] = text, cut
+        if not dd.is_main():
+            return {}
+    else:
+        answers, cut_off = mine, mine_cut
     scored = ["" if cut else answer for answer, cut in zip(answers, cut_off)]
     columns = {key: [row[key] for row in used] for key in ("reference", "spec", "states", "upright", "tags",
                                                            "prompt_schema", "damaged")}
@@ -388,7 +402,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
         metrics = evaluate_rows(rows, data_dir, evaluator, model, args.max_completion_tokens, Path(args.out))
     finally:
         dd.cleanup()
-    print(json.dumps(metrics, indent=2))
+    if metrics:
+        print(json.dumps(metrics, indent=2))
 
 
 def load_wrapper(args: argparse.Namespace, dtype: Any):
