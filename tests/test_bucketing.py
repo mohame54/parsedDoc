@@ -7,11 +7,11 @@ import pytest
 import torch
 from PIL import Image
 
-from train import distributed as dd
-from train.dataset import LengthBucketBatchSampler, make_loader, set_epoch
-from train.hub import HubPusher, adapter_state, resolve_resume
+from train.training import distributed as dd
+from train.examples.dataset import make_loader, set_epoch
+from train.training.hub import HubPusher, adapter_state, resolve_resume
 from train.processors import DatasetProcessor
-from train.sft import SFTConfig, _window_weights, train_sft
+from train.training.sft import SFTConfig, _window_weights, train_sft
 
 from .test_derive import _record
 from .test_train_batching import _transform
@@ -200,7 +200,6 @@ def test_resume_paths_pass_through_unless_they_point_at_the_hub():
 
 def test_lora_adapter_round_trips_through_peft(tmp_path):
     peft = pytest.importorskip("peft")
-    from safetensors.torch import load_file
 
     class Toy(torch.nn.Module):
         def __init__(self):
@@ -320,7 +319,7 @@ def test_validation_loss_is_logged_before_training_every_n_steps_and_each_epoch(
 
 
 def test_validation_loss_weights_every_target_token_equally():
-    from train.sft import evaluate
+    from train.training.sft import evaluate
 
     class Fixed(torch.nn.Module):
         def __init__(self):
@@ -368,7 +367,7 @@ def test_a_lora_folder_always_carries_the_slim_adapter_state_even_without_the_op
 
 
 def test_the_report_goes_into_the_folder_and_the_comparison_into_summary(tmp_path):
-    from train.ckpt_report import build_checkpoint_report, write_index
+    from train.evaluation.ckpt_report import build_checkpoint_report, write_index
     history = {"train/loss": [(s, 1.0 / s) for s in range(1, 30)], "val/loss": [(10, 0.5), (20, 0.4)]}
     reports = tmp_path / "reports"
     report = build_checkpoint_report(history, 20, reports / "sft_step_0000020", kind="sft")

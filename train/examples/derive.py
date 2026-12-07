@@ -15,6 +15,7 @@ from typing import Callable
 
 from .describe import Describer
 from labeller.validate import trend_of  # noqa: E402
+from .visual_attributes import drop_surplus_absent, visual_attributes  # noqa: E402
 from .render import (EXTRACT_SCHEMA, FIGURES_SCHEMA, FORMAT_LABEL, OUTPUT_RULES, SCHEMA_RULES, VISUAL_SCHEMA, VISUAL_TYPES,
                      render_schema, serialise, values)
 
@@ -117,7 +118,7 @@ PROMPTS.update({
 })
 
 # Training targets follow what structured-output serving supports: JSON Schema in, JSON out. The other
-# renderers (Pydantic, TypeScript, SQL, dataclass, YAML, XML, CSV) stay in train/render.py but are not drawn.
+# renderers (Pydantic, TypeScript, SQL, dataclass, YAML, XML, CSV) stay in train/examples/render.py but are not drawn.
 STRUCTURED_SCHEMA_FORMATS = ["json_schema"]
 STRUCTURED_OUTPUT_FORMATS = ["json"]
 
@@ -271,25 +272,31 @@ def _visual(record: dict, rng: random.Random):
 
 
 def _propose_schema(record: dict, rng: random.Random):
-    if not record["fields"]:
+    fields = list(record["fields"]) + (visual_attributes(record) if record.get("_visual", True) else [])
+    if not fields:
         return []
     fmt = rng.choice(STRUCTURED_SCHEMA_FORMATS)
     args = {"format": FORMAT_LABEL[fmt], "rules": SCHEMA_RULES[fmt]}
-    return [(args, render_schema(record, fmt), list(range(len(record["images"]))))]
+    return [(args, render_schema(dict(record, fields=fields), fmt), list(range(len(record["images"]))))]
 
 
 # Per-example odds of each prompt style for schema-conditioned extraction; they combine independently.
 P_DESCRIBED, P_PREAMBLE, P_SUBSET = 0.5, 0.3, 0.3
+P_VISUAL_ONLY = 0.3       # share of schema extractions that ask only what must be seen, when the page has such things
 
 
 def _extract_to_schema(record: dict, rng: random.Random, describer: Describer | None = None):
-    if not record["fields"]:
+    visual = visual_attributes(record) if record.get("_visual", True) else []
+    visual = drop_surplus_absent(visual, record.get("_keep_absent") or {}, rng)    # training only
+    if not record["fields"] and not visual:
         return []
     describer = describer or Describer()
     fields = list(record["fields"])
     if len(fields) > 1 and rng.random() < P_SUBSET:     # ask for fewer fields, in a different order
         rng.shuffle(fields)
         fields = fields[: rng.randint(1, len(fields))]
+    if visual:                                          # what must be seen is always asked, sometimes alone
+        fields = visual if rng.random() < P_VISUAL_ONLY else fields + visual
     document_type = record.get("document_type") or "document"
     described = rng.random() < P_DESCRIBED              # descriptions inside the schema
     schema = json.loads(render_schema(dict(record, fields=fields), "json_schema", describer if described else None))

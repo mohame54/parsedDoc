@@ -2,7 +2,7 @@ import json
 
 from PIL import Image
 
-from train.show import differences, load, render_html, render_text
+from train.evaluation.show import differences, load, render_html, render_text
 
 
 def _row(**kw):

@@ -19,7 +19,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import requests
-from tqdm import tqdm
 
 log = logging.getLogger("corpus")
 

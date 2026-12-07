@@ -1,10 +1,9 @@
 """The chunked loss equals the full-logits causal-LM loss, value and gradients, without building the logits."""
-import pytest
 import torch
 from torch import nn
 
-import train.model as model_module
-from train.model import DeepSeekOCR
+import train.training.model as model_module
+from train.training.model import DeepSeekOCR
 
 
 class StubHF(nn.Module):

@@ -249,12 +249,6 @@ STAGE2_DESCRIBED_RESPONSE_SCHEMA = _with_description(STAGE2_RESPONSE_SCHEMA)
 STAGE2_V3_DESCRIBED_RESPONSE_SCHEMA = _with_description(STAGE2_V3_RESPONSE_SCHEMA)
 
 
-def stage2_schema(multimodal: bool, described: bool) -> dict:
-    if multimodal:
-        return STAGE2_V3_DESCRIBED_RESPONSE_SCHEMA if described else STAGE2_V3_RESPONSE_SCHEMA
-    return STAGE2_DESCRIBED_RESPONSE_SCHEMA if described else STAGE2_RESPONSE_SCHEMA
-
-
 # --- Stage 2 v7: figures (charts, diagrams, photos, formulas) and strikethrough / underline --------------
 # v1-v6 keep their own enums so saved outputs keep validating. v7 only adds to them.
 CHART_TYPES = ["bar_chart", "line_chart", "area_chart", "scatter_plot", "pie_chart"]

@@ -28,6 +28,7 @@ train = [
   "peft>=0.13",
   "accelerate>=0.34",
   "tensorboard>=2.16",
+  "opencv-python-headless>=4.8",  # the `real` page degradation (train/augment/effects.py)
   "matplotlib>=3.8",              # the graphs in every checkpoint's metrics report
   "bitsandbytes>=0.43; sys_platform == 'linux'",
 ]

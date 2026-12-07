@@ -1,10 +1,9 @@
-import types
 
 import pytest
 import torch
 from PIL import Image
 
-from train.dataset import TransformCollator, make_loader
+from train.examples.dataset import make_loader
 from train.processors import (DatasetProcessor, DeepSeekOCRCollator, DeepSeekOCRV1Transform,
                               DeepSeekOCRV2Transform, SequenceTooLong, V1_SPEC, V2_SPEC, create_transform,
                               merge_page_images, model_family, to_device)

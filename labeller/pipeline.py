@@ -15,7 +15,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable
 
 
@@ -670,7 +669,6 @@ def _process_result(cfg: AnnotationConfig, store: Store, stage: int, doc_id: str
     st = store.status(doc_id)
     if not st or st["state"] != f"awaiting_stage{stage}":
         return "skipped"
-    scfg = cfg.stage1 if stage == 1 else cfg.stage2
     version = _version_used(stage, cfg, st)
     key = request_key(doc_id, stage, version)
     if key not in results:

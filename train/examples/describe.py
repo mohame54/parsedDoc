@@ -7,7 +7,7 @@ how values are formatted. This module produces that text automatically.
     describer.field("invoice", field)                      # table entry, else a template from name + type
 
 Descriptions never contain a field's value, and the formatting rules below describe exactly what
-`train.render.typed_value` does to the answers, so the text and the target never disagree.
+`train.examples.render.typed_value` does to the answers, so the text and the target never disagree.
 """
 from __future__ import annotations
 

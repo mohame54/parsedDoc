@@ -2,7 +2,7 @@
 
 The labeller stores two values per field: `raw_value` (copied from the transcription, and checked against it by
 `validate.validate_fields`) and `normalized_value` (Gemini's cleaned-up form, which nothing checked). Training and
-`train.render.typed_value` use the normalised value whenever there is one, so a rewrite such as `Nov.` -> `November`
+`train.examples.render.typed_value` use the normalised value whenever there is one, so a rewrite such as `Nov.` -> `November`
 or `T.G.I.FRIDAY'S` -> `T.G.I. FRIDAY'S` became the answer the model is asked to give, although the page says otherwise.
 
 `clean_field` keeps a normalisation only when it can be derived from the raw text:

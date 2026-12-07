@@ -8,7 +8,7 @@ from torch import nn
 
 peft = pytest.importorskip("peft")
 
-from train.model import DeepSeekOCR  # noqa: E402
+from train.training.model import DeepSeekOCR  # noqa: E402
 
 
 class _LM(nn.Module):

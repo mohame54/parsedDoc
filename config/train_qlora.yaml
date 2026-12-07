@@ -5,6 +5,7 @@ extends: train.yaml
 
 model:
   quant: 4bit
+  train_vision: false          # on a quantized base only adapters train, and the vision side has none
 
 lora:
   dropout: 0.1

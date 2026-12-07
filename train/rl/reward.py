@@ -1,7 +1,7 @@
-"""Reward for the RL answers (extended format, see train/rl_prompts.py). Plain SFT scoring is in train/gen_eval.py and
+"""Reward for the RL answers (extended format, see train/examples/answer_format.py). Plain SFT scoring is in train/evaluation/gen_eval.py and
 is not changed by this module.
 
-Every reference field has a state, set when the example was built (train/rl_data.py):
+Every reference field has a state, set when the example was built (train/rl/data.py):
   answerable   the field is readable.
   partial      the field is hard to read.
   must_abstain the field is unreadable on this page.
@@ -44,8 +44,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .gen_eval import align, extract_json, flatten, is_null, record_label, schema_score, value_credit
-from .rl_prompts import AnswerSpec, confidence_value, unwrap_answer
+from ..evaluation.scoring import align, extract_json, flatten, is_null, record_label, schema_score, value_credit
+from ..examples.answer_format import AnswerSpec, confidence_value, unwrap_answer
 
 LAMBDA = 1.0          # cost of a wrong value on an untouched readable field
 PARTIAL_WRONG = 0.5   # cost of a wrong value on a field that is only hard to read

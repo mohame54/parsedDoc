@@ -5,8 +5,8 @@ import random
 
 import pytest
 
-from train.gen_eval import schema_from_prompt, schema_score
-from train.rl_prompts import (AnswerSpec, build_prompt, confidence_value, sample_spec, unwrap_answer, wrap_answer,
+from train.evaluation.scoring import schema_from_prompt, schema_score
+from train.examples.answer_format import (AnswerSpec, build_prompt, confidence_value, sample_spec, unwrap_answer, wrap_answer,
                               wrap_schema)
 
 SCHEMA = {"type": "object", "properties": {
@@ -91,7 +91,7 @@ def _extended_dataset(tmp_path, **kwargs):
     from PIL import Image
 
     from tests.test_derive import _record
-    from train.dataset import DocumentDataset
+    from train.examples.dataset import DocumentDataset
     from train.processors import DatasetProcessor
     record = _record()
     rel = record["images"][0]
@@ -125,7 +125,7 @@ def test_extended_p_zero_changes_nothing_and_other_tasks_are_never_touched(tmp_p
 
 
 def test_planning_sees_the_extended_label_and_the_rotation_matches_the_applied_turn(tmp_path):
-    from train.degrade import upright_turn
+    from train.augment.degrade import upright_turn
     ds = _extended_dataset(tmp_path, extended_p=1.0, augment="strong", augment_p=1.0)
 
     def length(sizes, prompt, label):

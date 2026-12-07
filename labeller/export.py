@@ -195,7 +195,7 @@ def _dataset_card(summary: dict, target: Path) -> dict:
         },
         "load": ("from datasets import load_dataset\n"
                  "ds = load_dataset('json', data_files={'train': 'sft/extract_train.jsonl'})  # run from this folder\n"
-                 "# many-task training: see train/dataset.py\n"
+                 "# many-task training: see train/examples/dataset.py\n"
                  "# images are paths in row['images']; open with PIL.Image.open(path)"),
     }
 

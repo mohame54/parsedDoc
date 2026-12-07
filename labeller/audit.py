@@ -14,7 +14,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .clean import clean_field, squash
+from .clean import clean_field
 
 
 def audit(root: str | Path, splits: tuple[str, ...] = ("train", "val", "test"), examples: int = 10) -> dict:

@@ -1,5 +1,6 @@
-"""RL answer formats: the plain schema answer, or an extended one that also carries a confidence per field, an
-optional reason, and the page rotation. SFT never sees these; they are built only for the RL data.
+"""Answer formats: the plain schema answer, or an extended one that also carries a confidence per field, an
+optional reason, and the page rotation. RL data is built in these formats, and SFT writes a share of its schema
+extractions in them too (`extended_p`).
 
 An `AnswerSpec` says which key names and scale the answer uses. It is sampled per example, so the model learns the
 idea (value + how sure + why + how the page is turned) and not one fixed spelling. The spec is stored with the
@@ -19,7 +20,7 @@ import random
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .gen_eval import record_label
+from ..evaluation.scoring import record_label
 
 VALUE_KEYS = ("value", "val", "answer")
 CONFIDENCE_KEYS = ("confidence", "confi", "certainty", "score")

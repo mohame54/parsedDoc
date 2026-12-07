@@ -3,7 +3,7 @@
     build_checkpoint_report(history, step, out_dir, kind="sft")     # one checkpoint's folder
     write_index(reports_dir)                                        # the comparison across all of them
 
-`history` is {series name: [(step, value), ...]} (train/metrics.py `MetricLogger.history`, or `load_history` of its
+`history` is {series name: [(step, value), ...]} (train/training/metrics.py `MetricLogger.history`, or `load_history` of its
 `metrics.jsonl`). `kind` picks what is reported:
 
   sft  train loss, validation loss, generation scores per task (and strict F1 / hallucination), learning rate, grad norm
@@ -113,8 +113,8 @@ RUN_KEYS = ("model_id", "kind", "lr", "epochs", "max_steps", "batch_tokens", "gr
 
 def _rl_components() -> list[dict[str, Any]]:
     """One panel per reward component, each on its own scale, so no term hides inside the average. The weights are
-    the reward's own (train/rl_reward.py)."""
-    from .rl_reward import WEIGHTS
+    the reward's own (train/rl/reward.py)."""
+    from ..rl.reward import WEIGHTS
     meaning = {"content": "right values; abstaining on unreadable fields; no invented values",
                "calibration": "stated confidence matches being right", "damaged": "careful answers on damaged and unreadable text", "schema": "answer follows the prompt's schema",
                "rotation": "reported page rotation is right", "reason": "reason tag matches the degradation"}

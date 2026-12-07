@@ -29,10 +29,10 @@ from torch.utils.data import DataLoader
 from corpus.progress import Progress
 
 from . import distributed as dd
-from .dataset import set_epoch
+from ..examples.dataset import set_epoch
 from .hub import state_name
 from .metrics import MetricLogger
-from .processors.base import to_device
+from ..processors.base import to_device
 
 log = logging.getLogger("train.sft")
 
@@ -53,11 +53,11 @@ class SFTConfig:
     batch_adapter: Callable[[dict], dict] | None = None   # maps collator keys to the model's forward kwargs
     val_loader: DataLoader | None = None
     eval_every: int = 0                        # validate every N optimizer steps (0 = at the end of each epoch only)
-    gen_eval: Any = None                       # train.gen_eval.GenerationEvaluator: generate answers and score them
+    gen_eval: Any = None                       # train.evaluation.gen_eval.GenerationEvaluator: generate answers and score them
     gen_eval_every: int = 0                    # also every N steps (0 = before the first step and at the end)
     loss_weighting: str = "batch"              # batch: mean of the micro-batch losses | token: every target token equal
     max_steps: int = 0                         # stop after this many optimizer steps (0 = run all epochs); for memory probes
-    hub: Any = None                            # train.hub.HubPusher on rank 0 (checkpoints go to a Hugging Face repo)
+    hub: Any = None                            # train.training.hub.HubPusher on rank 0 (checkpoints go to a Hugging Face repo)
     kind: str = "sft"                          # what is being trained: picks the metrics of the checkpoint reports
     state_prefix: str = ""                     # put before every checkpoint / report / hub folder name (sft, rl, ...)
     reports: bool = True                       # a metrics report with graphs next to every checkpoint
@@ -360,7 +360,7 @@ def _write_report(model: nn.Module, cfg: "SFTConfig", logger, step: int, out_dir
     """The metrics report of this checkpoint (and the refreshed comparison of all of them). A failure here only costs
     the report, never the run."""
     try:
-        from .ckpt_report import build_checkpoint_report, write_index
+        from ..evaluation.ckpt_report import build_checkpoint_report, write_index
         generations = None
         if cfg.gen_eval is not None and getattr(cfg.gen_eval, "out_dir", None):
             candidate = Path(cfg.gen_eval.out_dir) / f"generations_step_{step:07d}.jsonl"

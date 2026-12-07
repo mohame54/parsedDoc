@@ -1,4 +1,4 @@
-# A100 80GB (one GPU), SFT: LoRA r128/alpha256 + vision tower, bf16, no gradient checkpointing, 8k-token samples.
+# A100 80GB (one GPU), SFT: LoRA r64/alpha128 + vision tower, bf16, gradient checkpointing, 8k-token samples.
 # Run: python -m train.train --config config/train_a100.yaml   (add --max-steps 3 first as a memory probe)
 # Derived from config/train.yaml; the other comments there still apply.
 
@@ -29,14 +29,14 @@ model:
 
 lora:
   enabled: true
-  r: 128
-  alpha: 256
-  dropout: 0.05
+  r: 64                        # smaller than the earlier 128: ~1100 documents overfit quickly
+  alpha: 128
+  dropout: 0.1
   target_modules: null         # null = the language model's attention and MLP projections; or a regex / list of names
 
 data:
   root: data/export/clean      # the cleaned export (python -m labeller.clean <unverified> <clean>)
-  # preset: structured         # task mix, see train/processors/mixture.py; unset = visual with train_vision, else structured
+  preset: visual               # figure, checkbox, stamp and signature tasks upweighted (train/processors/mixture.py)
   descriptions: null           # JSON from `labeller describe-collect`; null = template descriptions
   max_length: 8192             # longest sample in tokens, image included; longer ones are left out
   merge_pages: null            # vertical | horizontal | grid; null = the model's default
@@ -45,9 +45,9 @@ data:
   exclude_languages: [de]      # ISO codes left out of training, validation and the generation check (null = keep all)
   max_documents: null          # use only the first N documents (null = all); handy for an overfit test
   val_max_documents: 256        # validate on the first N documents of val.jsonl (null = all); each pass costs time
-  augment: "soft"              # soft | strong: how hard a degraded training page is hit (validation is never degraded)
-  augment_p: 0.2               # share of training examples that get degraded (0.2 = a fifth); 0 = off
-  extended_p: 0.3              # share of schema extractions in the extended format (confidence, reason, rotation)
+  augment: "real"              # off | soft | strong | real (quarter turns + phone / scan / fax / chat-app / screen, train/augment/degrade.py)
+  augment_p: 0.4               # share of training examples that get degraded (about 12% of all pages end up turned); 0 = off
+  extended_p: 0.5              # share of schema extractions in the extended format (confidence, reason, rotation)
 
 batching:
   batch_tokens: 24576         # padded tokens per micro-batch; with grad_checkpointing this is ~20-30 GB on an 80 GB card, so raise it after the probe
@@ -70,20 +70,20 @@ optimizer:
 
 training:
   strategy: single             # one A100 80GB, no torchrun needed
-  epochs: 10
+  epochs: 4                    # the 10-epoch run had its best validation loss around epoch 2: pick the best checkpoint, not the last
   grad_accum: 4                # samples per step = grad_accum x samples per micro-batch (about 4 at 16k tokens): check the log, aim for ~64
   precision: bf16              # A100 supports bf16: no loss scaler, no fp16 overflow
   compile: false               # varying batch shapes make it recompile; leave off with bucketing
   max_steps: 0                 # stop after this many optimizer steps; 0 = run all epochs
   eval: true                   # validation loss (val/loss in TensorBoard): before training, every eval_every steps, each epoch
-  eval_every: 200              # steps between validations (0 = only at the end of each epoch)
+  eval_every: 100              # steps between validations (0 = only at the end of each epoch)
   gen_eval: true               # generation check: generate answers for validation examples and score them (slow)
   gen_eval_every: 200          # also every 200 steps (0 = only before the first step, with the base model, and at the end)
   gen_eval_at_save: false      # off to save GPU minutes; validation loss still runs every eval_every steps
   gen_samples_per_task: 2      # validation examples per task to generate
   gen_max_new_tokens: 2048     # most tokens generated; examples with a longer reference are left out
   gen_batch_size: 4
-  grad_checkpointing: false    # the probe peaked at 31 GB without it on the 80 GB card, and it runs ~1.8x faster; turn on if you raise batch_tokens a lot
+  grad_checkpointing: true     # much less memory with the vision tower trained, but about 1.8x slower on the 80 GB card
   chunked_loss: true           # loss over the supervised positions only, in chunks: far less memory on long batches
 
 checkpoints:

@@ -1,5 +1,4 @@
 """Stage 2 v7 figures, per-source visual routing, grouped question sidecars (ChartQA) and config sanity."""
-import copy
 import json
 import sys
 import types

@@ -9,8 +9,8 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-from ..derive import TASKS, derive
-from ..describe import Describer
+from ..examples.derive import TASKS, derive
+from ..examples.describe import Describer
 from .base import NoFittingExample
 
 
@@ -30,9 +30,11 @@ PRESETS: dict[str, dict[str, float]] = {
 
 class DatasetProcessor:
     def __init__(self, tasks: dict[str, float] | list[str] | None = None, preset: str = "structured",
-                 descriptions: "str | Path | dict[str, str] | None" = None):
+                 descriptions: "str | Path | dict[str, str] | None" = None, visual_attributes: bool = True):
         """`descriptions`: a JSON file (or dict) of attribute descriptions from `labeller describe-*`; fields
-        without an entry get a template description."""
+        without an entry get a template description. `visual_attributes`: schema extraction also asks what has to be
+        seen (signature, checkboxes, chart trend; train/examples/visual_attributes.py)."""
+        self.visual_attributes = visual_attributes
         self.describer = Describer(descriptions) if isinstance(descriptions, dict) else Describer.load(descriptions)
         if tasks is None:
             tasks = PRESETS[preset]
@@ -43,10 +45,13 @@ class DatasetProcessor:
             raise ValueError(f"unknown tasks {sorted(unknown)}; available: {sorted(TASKS)}")
         self.weights = {name: float(w) for name, w in tasks.items() if w > 0}
 
+    def _view(self, record: dict) -> dict:
+        return record if self.visual_attributes else dict(record, _visual=False)
+
     def expand(self, record: dict, seed: int = 0, epoch: int = 0) -> list[dict]:
         """Every example the record supports for the enabled tasks."""
         rng = random.Random(f"{seed}:{epoch}:{record['id']}:expand")
-        return derive(record, rng, list(self.weights), self.describer)
+        return derive(self._view(record), rng, list(self.weights), self.describer)
 
     def sample(self, record: dict, epoch: int = 0, index: int = 0, seed: int = 0, accept=None) -> dict:
         """One example: a task is picked by weight among those the record supports, then one of that
@@ -55,7 +60,7 @@ class DatasetProcessor:
         NoFittingExample is raised."""
         rng = random.Random(f"{seed}:{epoch}:{index}:{record['id']}")
         by_task: dict[str, list[dict]] = {}
-        candidates = derive(record, rng, list(self.weights), self.describer)
+        candidates = derive(self._view(record), rng, list(self.weights), self.describer)
         if not candidates:
             raise NoFittingExample(f"{record['id']} supports none of the enabled tasks {sorted(self.weights)}")
         for example in candidates:

@@ -30,7 +30,7 @@ from typing import Any
 
 import yaml
 
-CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
+CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 
 # section -> {yaml key: argparse destination}
 SECTIONS: dict[str, dict[str, str]] = {

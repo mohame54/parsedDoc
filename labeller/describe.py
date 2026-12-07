@@ -1,7 +1,7 @@
 """Optional Gemini pass that writes one-line descriptions for the attributes in the exported records.
 
 Opt-in and separate from the labelling pipeline: it costs API calls, and the training data works without
-it (train/describe.py falls back to templates). One request per document type lists that type's distinct
+it (train/examples/describe.py falls back to templates). One request per document type lists that type's distinct
 (section, attribute, data type) triples, so the cost is a handful of small text requests, not one per document.
 
     labeller describe-submit --records data/export/train.jsonl     # uploads and submits one batch job
@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
-from train.describe import key
+from train.examples.describe import key
 
 from . import gemini
 
@@ -79,7 +79,7 @@ def build_lines(attributes: dict[str, dict[tuple[str, str], str]], max_output_to
 
 
 def parse_results(output_text: str, attributes: dict[str, dict[tuple[str, str], str]]) -> dict[str, str]:
-    """Table keyed by train.describe.key. Anything not asked for, empty, or too long is dropped, and the
+    """Table keyed by train.examples.describe.key. Anything not asked for, empty, or too long is dropped, and the
     templates cover the gaps."""
     table: dict[str, str] = {}
     for line_key, (text, error) in gemini.parse_output_text(output_text).items():

@@ -6,7 +6,6 @@ import zipfile
 from pathlib import Path
 
 import requests
-from PIL import Image
 from .progress import Progress
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}

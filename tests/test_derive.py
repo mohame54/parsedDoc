@@ -6,10 +6,10 @@ import pytest
 import yaml
 from PIL import Image
 
-from train.dataset import DocumentDataset
-from train.derive import TASKS, derive
+from train.examples.dataset import DocumentDataset
+from train.examples.derive import TASKS, derive
 from train.processors import DatasetProcessor
-from train.render import render_schema, serialise, values
+from train.examples.render import render_schema, serialise, values
 
 
 def _record():
@@ -109,7 +109,7 @@ def test_dataset_items_are_prompt_images_label_and_redraw_in_train(tmp_path):
 def test_extract_and_visual_targets_validate_against_the_schema_shown_in_the_prompt():
     from jsonschema import Draft202012Validator
 
-    from train.render import EXTRACT_SCHEMA, VISUAL_SCHEMA
+    from train.examples.render import EXTRACT_SCHEMA, VISUAL_SCHEMA
 
     record = _record()
     record["tables"][0]["evidence"] = ["P1-L3"]
@@ -138,7 +138,8 @@ def test_extract_to_schema_styles_vary_and_answers_always_validate_against_the_p
         assert list(Draft202012Validator(schema).iter_errors(answer)) == [], (seed, prompt)
         described = '"description"' in prompt.split("JSON Schema:\n", 1)[1]
         preamble = prompt.startswith(("You are extracting", "The document is", "Task: structured"))
-        subset = sum(len(v) for v in answer.values()) < 3
+        text_fields = sum(len(v) for section, v in answer.items() if section != "visual_findings")
+        subset = 0 < text_fields < 3            # 0 is the visual-only request, not a subset of the text fields
         seen["described"] += described
         seen["preamble"] += preamble
         seen["subset"] += subset
@@ -149,7 +150,7 @@ def test_extract_to_schema_styles_vary_and_answers_always_validate_against_the_p
 
 
 def test_number_and_checkbox_values_are_typed_to_match_the_schema():
-    from train.render import typed_value
+    from train.examples.render import typed_value
 
     f = lambda t, v, st="extracted": {"data_type": t, "normalized_value": v, "raw_value": v, "status": st}  # noqa: E731
     assert typed_value(f("number", "1,200.50")) == ("number", 1200.5)
@@ -162,7 +163,7 @@ def test_number_and_checkbox_values_are_typed_to_match_the_schema():
 
 
 def test_descriptions_come_from_the_table_with_a_template_fallback():
-    from train.describe import Describer, key
+    from train.examples.describe import Describer, key
 
     field = {"name": "invoice_date", "section": "header", "data_type": "date"}
     assert "YYYY-MM-DD" in Describer().field("invoice", field)
@@ -175,7 +176,7 @@ def test_describe_pass_builds_one_request_per_document_type_and_parses_the_answe
     import json as _json
 
     from labeller import describe as d
-    from train.describe import key
+    from train.examples.describe import key
 
     attributes = d.collect_attributes([_record(), _record()])
     assert set(attributes) == {"invoice_form"}
@@ -192,7 +193,7 @@ def test_describe_pass_builds_one_request_per_document_type_and_parses_the_answe
 
 
 def test_a_fields_own_description_wins_over_the_table_and_the_template():
-    from train.describe import Describer, key
+    from train.examples.describe import Describer, key
 
     field = {"name": "invoice_date", "section": "header", "data_type": "date",
              "description": "Date the invoice was issued."}
@@ -224,7 +225,7 @@ def _chart_record():
 def test_figure_and_chart_tasks_answers_come_from_the_data_and_validate_against_their_schema():
     from jsonschema import Draft202012Validator
 
-    from train.render import EXTRACT_SCHEMA
+    from train.examples.render import EXTRACT_SCHEMA
 
     examples = derive(_chart_record(), random.Random(2), ["figure", "chart_qa", "chart_trend", "extract"])
     by_task = {}
@@ -232,7 +233,7 @@ def test_figure_and_chart_tasks_answers_come_from_the_data_and_validate_against_
         by_task.setdefault(e["task"], []).append(e)
     figure = json.loads(by_task["figure"][0]["messages"][1]["content"])
     assert [f["figure_id"] for f in figure] == ["figure_1", "figure_2"] and "evidence" not in figure[0]
-    assert list(Draft202012Validator({"type": "array", "items": __import__("train.render", fromlist=["x"]).FIGURE_SCHEMA}).iter_errors(figure)) == []
+    assert list(Draft202012Validator({"type": "array", "items": __import__("train.examples.render", fromlist=["x"]).FIGURE_SCHEMA}).iter_errors(figure)) == []
     assert by_task["chart_qa"][0]["messages"][1]["content"] == "Mar"          # the annotated answer, not a guess
     assert "Empty?" not in json.dumps([e["messages"][0]["content"] for e in by_task["chart_qa"]])
     answers = {e["messages"][0]["content"][-1]["text"]: e["messages"][1]["content"] for e in by_task["chart_trend"]}

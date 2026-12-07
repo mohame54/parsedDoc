@@ -47,9 +47,9 @@ data:
   exclude_languages: [de]      # ISO codes left out of training, validation and the generation check (null = keep all)
   max_documents: null          # use only the first N documents (null = all); handy for an overfit test
   val_max_documents: 64        # validate on the first N documents of val.jsonl (null = all); each pass costs time
-  augment: "soft"              # soft | strong: how hard a degraded training page is hit (validation is never degraded)
-  augment_p: 0.2               # share of training examples that get degraded (0.2 = a fifth); 0 = off
-  extended_p: 0.3              # share of schema extractions in the extended format (confidence, reason, rotation)
+  augment: "real"              # off | soft | strong | real (quarter turns + phone / scan / fax / chat-app / screen, train/augment/degrade.py)
+  augment_p: 0.35               # share of training examples that get degraded (about 12% of all pages end up turned); 0 = off
+  extended_p: 0.5              # share of schema extractions in the extended format (confidence, reason, rotation)
 
 batching:
   batch_tokens: 24576         # padded tokens per micro-batch; with grad_checkpointing this is ~20-30 GB on an 80 GB card, so raise it after the probe
@@ -85,7 +85,7 @@ training:
   gen_samples_per_task: 2      # validation examples per task to generate
   gen_max_new_tokens: 2048     # most tokens generated; examples with a longer reference are left out
   gen_batch_size: 4
-  grad_checkpointing: false    # the probe peaked at 31 GB without it on the 80 GB card, and it runs ~1.8x faster; turn on if you raise batch_tokens a lot
+  grad_checkpointing: true     # much less memory with the vision tower trained, but about 1.8x slower on the 80 GB card
   chunked_loss: true           # loss over the supervised positions only, in chunks: far less memory on long batches
 
 checkpoints:

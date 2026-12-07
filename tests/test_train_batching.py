@@ -6,7 +6,7 @@ import pytest
 import torch
 from PIL import Image
 
-from train.dataset import make_loader
+from train.examples.dataset import make_loader
 from train.processors import DatasetProcessor, InstructCollator, InstructTransform
 
 from .test_derive import _record
@@ -109,7 +109,7 @@ def _ids(loader):
 
 
 def test_ranks_get_disjoint_equal_shards_and_epochs_reshuffle(tmp_path):
-    from train.dataset import set_epoch
+    from train.examples.dataset import set_epoch
     _many_docs(tmp_path)
     shards = [make_loader(tmp_path, "train", batch_size=2, rank=r, world_size=3) for r in range(3)]
     docs = lambda loader: [i.split("#")[0] for i in _ids(loader)]  # noqa: E731
@@ -137,7 +137,7 @@ def test_eval_split_is_not_shuffled_and_keeps_every_document(tmp_path):
 
 
 def test_epoch_reaches_workers_through_the_sampler(tmp_path):
-    from train.dataset import set_epoch
+    from train.examples.dataset import set_epoch
     _many_docs(tmp_path, 4)
     loader = make_loader(tmp_path, "train", batch_size=4, num_workers=2, shuffle=False, persistent_workers=True)
     set_epoch(loader, 0)
@@ -183,7 +183,7 @@ def test_image_size_letterboxes_every_page_to_one_size():
 
 
 def test_overlong_examples_raise_or_are_replaced_without_changing_batch_shape(tmp_path):
-    from train.dataset import TransformCollator
+    from train.examples.dataset import TransformCollator
     from train.processors import SequenceTooLong
     image = Image.new("RGB", (4, 4))
     transform = _transform(max_length=24)
@@ -214,7 +214,7 @@ def test_merge_pages_gives_one_image_with_a_divider():
 
 
 def test_stats_report_and_token_lengths(tmp_path):
-    from train.stats import image_report, length_report, merged_size
+    from train.evaluation.stats import image_report, length_report, merged_size
     assert merged_size([(100, 200), (50, 100)], "vertical") == (100, 200 + 200 + 8)
     _many_docs(tmp_path, 6)
     Image.new("RGB", (100, 100)).save(tmp_path / "p.png")

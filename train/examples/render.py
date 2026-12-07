@@ -78,7 +78,7 @@ def values(fields: list[dict]) -> dict[str, dict]:
 
 
 def render_schema(record: dict, fmt: str, describe: Any = None) -> str:
-    """`describe` (a train.describe.Describer) adds attribute descriptions; only JSON Schema carries them."""
+    """`describe` (a train.examples.describe.Describer) adds attribute descriptions; only JSON Schema carries them."""
     fields, title = record["fields"], record.get("document_type") or "document"
     if fmt == "json_schema":
         return _json_schema(_sections(fields), title, describe)
@@ -220,7 +220,7 @@ VISUAL_SCHEMA = {"type": "array", "items": _obj({
     "type": _enum(VISUAL_TYPES), "state": _enum(_ELEMENT_STATES), "description": _STR, "page": _INT})}
 
 
-# The conventions each renderer / serialiser applies. They are appended to the matching prompts (train/derive.py)
+# The conventions each renderer / serialiser applies. They are appended to the matching prompts (train/examples/derive.py)
 # so the target format is stated, never left for the model to guess. Keep in sync with the renderers above.
 _TYPE_RULE = "Use number types for amounts and quantities, date types for dates and boolean for yes/no."
 SCHEMA_RULES = {

@@ -1,8 +1,8 @@
 """Builds RL examples from a labelled document: the page is partly made unreadable on purpose, then rotated and
-degraded, and every reference field gets a state the reward uses (see train/rl_reward.py).
+degraded, and every reference field gets a state the reward uses (see train/rl/reward.py).
 
 Order matters: masks are drawn on the ORIGINAL page (so their boxes need no mapping), then the page is turned and
-degraded (train/degrade.py), then the result is OCR'd again. A field whose value is still readable anywhere on the
+degraded (train/augment/degrade.py), then the result is OCR'd again. A field whose value is still readable anywhere on the
 final page is `answerable`, not unreadable: the model must not be punished for reading a value that is there.
 
     example = build_example(base, rng, ocr_lines=lines_fn, ocr_text=text_fn, eligible=paths)
@@ -29,11 +29,11 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from .degrade import SEVERITIES, damage, plan_example, render, upright_turn
-from .gen_eval import flatten, fold, is_null, parse_number, schema_from_prompt, squash
-from .rl_prompts import build_prompt, sample_spec, wrap_answer, wrap_schema
+from ..augment.degrade import SEVERITIES, damage, plan_example, render, upright_turn
+from ..evaluation.scoring import flatten, fold, is_null, parse_number, schema_from_prompt, squash
+from ..examples.answer_format import build_prompt, sample_spec, wrap_answer, wrap_schema
 
-# mild / medium / severe are the compression and re-saving damage of train/degrade.py; the rest hide the box outright.
+# mild / medium / severe are the compression and re-saving damage of train/augment/degrade.py; the rest hide the box outright.
 MASKS = ("mild", "medium", "severe", "noise", "bar", "stain")
 MASK_WEIGHTS = (0.30, 0.25, 0.20, 0.25 / 3, 0.25 / 3, 0.25 / 3)
 # what the field should be after the mask, if OCR agrees (see step 3 of build_example)

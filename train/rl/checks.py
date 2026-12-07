@@ -1,4 +1,4 @@
-"""Checks for the risks of the GRPO run (train/rl.py). Each returns a `Check` with a status:
+"""Checks for the risks of the GRPO run (train/rl/cli.py). Each returns a `Check` with a status:
   pass  verified.   warn  a risk worth reading, the run can go on.   fail  the run would be wasted or break.
   skip  could not be checked here (no network, no GPU, TRL not installed), with the reason.
 
@@ -18,9 +18,9 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from .gen_eval import flatten, is_null, record_label
-from .rl_prompts import AnswerSpec, wrap_answer
-from .rl_reward import reward_rl, score_rl
+from ..evaluation.scoring import flatten, is_null, record_label
+from ..examples.answer_format import AnswerSpec, wrap_answer
+from .reward import reward_rl, score_rl
 
 REQUIRED_COLUMNS = ("prompt", "image", "reference", "upright", "spec", "states", "tags", "prompt_schema", "base_schema",
                     "damaged")
@@ -230,7 +230,7 @@ def check_batching(batch_size: int, grad_accum: int, num_generations: int, world
 
 
 def check_trl(reward_function: Any = None, trl_module: Any = None) -> list[Check]:
-    """The installed TRL has what `train/rl.py` passes to it. Version differences are the risk here."""
+    """The installed TRL has what `train/rl/cli.py` passes to it. Version differences are the risk here."""
     if trl_module is None:
         try:
             import trl as trl_module
@@ -245,11 +245,11 @@ def check_trl(reward_function: Any = None, trl_module: Any = None) -> list[Check
     elif absent:
         out.append(Check("GRPOConfig", "warn", f"settings this TRL does not have, they will be dropped: {absent}"))
     else:
-        out.append(Check("GRPOConfig", "pass", "every setting train/rl.py passes exists"))
+        out.append(Check("GRPOConfig", "pass", "every setting train/rl/cli.py passes exists"))
     params = inspect.signature(trl_module.GRPOTrainer.__init__).parameters
     lacking = [p for p in GRPO_TRAINER_ARGS if p not in params]
     out.append(Check("GRPOTrainer", "fail" if lacking else "pass",
-                     f"its constructor has no {lacking}" if lacking else "the constructor takes what train/rl.py passes"))
+                     f"its constructor has no {lacking}" if lacking else "the constructor takes what train/rl/cli.py passes"))
     no_callbacks = [p for p in GRPO_TRAINER_OPTIONAL if p not in params]
     if no_callbacks:
         out.append(Check("GRPOTrainer callbacks", "warn", "this TRL takes no `callbacks`: the metrics reports and the hub "
@@ -272,8 +272,8 @@ def check_processor(model_id: str, ocr_mode: str = "base") -> Check:
     try:
         from transformers import AutoConfig, AutoProcessor
 
-        from .processors import batch_adapter_for, create_transform
-        from .processors.deepseekOcr import IMAGE_TOKEN_ID
+        from ..processors import batch_adapter_for, create_transform
+        from ..processors.deepseekOcr import IMAGE_TOKEN_ID
         processor = AutoProcessor.from_pretrained(model_id)
         image_token_id = AutoConfig.from_pretrained(model_id).image_token_id
         transform = create_transform(model_id, mode=ocr_mode, fixed_length=False)
@@ -308,7 +308,7 @@ def check_processor(model_id: str, ocr_mode: str = "base") -> Check:
 # ---- the model (needs weights; run with --with-model) -------------------------------------------------
 
 def check_model(model_id: str, load_wrapper: Callable[[], Any], row: dict[str, Any], data_dir: Path) -> list[Check]:
-    """Builds the model the way `train` does (`load_wrapper` is train/rl.py's, merge + new LoRA included) and generates a
+    """Builds the model the way `train` does (`load_wrapper` is train/rl/cli.py's, merge + new LoRA included) and generates a
     few tokens for one row."""
     try:
         import torch

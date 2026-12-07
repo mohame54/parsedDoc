@@ -1,6 +1,6 @@
 import json
 
-from train.dataset import DocumentDataset
+from train.examples.dataset import DocumentDataset
 
 
 def test_exclude_languages(tmp_path):

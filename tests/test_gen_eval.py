@@ -5,7 +5,7 @@ import pytest
 import torch
 from PIL import Image
 
-from train.gen_eval import extract_json, flatten, normalise, score_example, summarise, value_credit, reward, suspicious_reference, schema_from_prompt, schema_score
+from train.evaluation.scoring import extract_json, flatten, normalise, score_example, summarise, value_credit, reward, suspicious_reference, schema_from_prompt, schema_score
 
 
 def test_json_is_found_inside_fences_and_surrounding_text():
@@ -133,7 +133,7 @@ class FakeWrapper(torch.nn.Module):
 
 
 def _evaluator(tmp_path):
-    from train.gen_eval import GenerationEvaluator
+    from train.evaluation.gen_eval import GenerationEvaluator
     from train.processors import DeepSeekOCRV2Transform, batch_adapter_for
 
     Image.new("RGB", (60, 80), "white").save(tmp_path / "p.png")
@@ -188,9 +188,7 @@ def test_run_scores_writes_the_answers_and_logs_scalars(tmp_path):
 
 
 def test_the_loop_runs_the_generation_check_at_the_start_every_n_steps_and_at_the_end(tmp_path):
-    from train.dataset import make_loader
-    from train.processors import DatasetProcessor
-    from train.sft import SFTConfig, train_sft
+    from train.training.sft import SFTConfig, train_sft
     from .test_bucketing import StubModel, _docs, _loader
 
     calls = []
@@ -210,7 +208,7 @@ def test_the_loop_runs_the_generation_check_at_the_start_every_n_steps_and_at_th
 
 
 def test_scoring_forgives_spacing_punctuation_and_slips_but_not_wrong_values():
-    from train.gen_eval import value_credit
+    from train.evaluation.scoring import value_credit
     ref = json.dumps({"name": "Bistecca RestaurantPtaLtd", "addr": "25 Mohamed Sultan Rd S(238969)", "total": "514.35"})
     close = json.dumps({"name": "Bistecca RestaurantPteLtd", "addr": "25 Mohamed Sultan Rd S (238969)", "total": "514.350"})
     out = score_example(close, ref)
@@ -240,7 +238,7 @@ def test_the_same_amount_written_differently_still_matches(pred, ref):
 
 
 def test_saved_answers_can_be_scored_again(tmp_path, capsys):
-    from train.gen_eval import main
+    from train.evaluation.gen_eval import main
     rows = [{"task": "field_qa", "prediction": "CD1234", "reference": "AB1234", "score": 1.0},
             {"task": "field_qa", "prediction": "AB1234", "reference": "AB1234", "score": 1.0}]
     path = tmp_path / "generations_step_0000001.jsonl"
@@ -268,8 +266,8 @@ def test_a_run_also_writes_its_summary(tmp_path):
 
 
 def test_the_command_passes_the_language_filter_and_loads_the_adapter_chain(monkeypatch, tmp_path):
-    from train import gen_eval
-    from train.model import DeepSeekOCR
+    from train.evaluation import gen_eval
+    from train.training.model import DeepSeekOCR
     seen = {}
 
     class Model:

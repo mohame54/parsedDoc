@@ -7,6 +7,8 @@ from typing import Any
 
 from PIL import Image
 
+from corpus.images import load_page, upright_rgb
+
 MERGE_MODES = ("vertical", "horizontal", "grid")
 
 
@@ -70,10 +72,9 @@ def as_rgb_page(image: Any) -> Image.Image | None:
     if image is None:
         return None
     if isinstance(image, (str, Path)):
-        with Image.open(image) as img:
-            return img.convert("RGB")
+        return load_page(image)
     if isinstance(image, Image.Image):
-        return image.convert("RGB")
+        return upright_rgb(image)
     raise TypeError(f"Unsupported image type: {type(image).__name__}. Expected PIL.Image, str, Path, or None.")
 
 

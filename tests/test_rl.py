@@ -1,17 +1,16 @@
-"""The CPU-testable parts of train/rl.py: the data rows, the reward adapter and the config filter. The TRL trainer
+"""The CPU-testable parts of train/rl/cli.py: the data rows, the reward adapter and the config filter. The TRL trainer
 itself is not exercised here."""
 import dataclasses
 import json
-import random
 
 import pytest
 
 from PIL import Image
 
-from train.rl import (build_rows, completion_text, load_rows, reward_function, supported_kwargs, to_dataset_row,
+from train.rl.cli import (build_rows, completion_text, load_rows, reward_function, supported_kwargs, to_dataset_row,
                       write_rows)
-from train.rl_prompts import wrap_answer
-from train.gen_eval import schema_from_prompt
+from train.examples.answer_format import wrap_answer
+from train.evaluation.scoring import schema_from_prompt
 
 SCHEMA = {"type": "object", "properties": {"name": {"type": ["string", "null"]}, "total": {"type": ["number", "null"]}},
           "required": ["name", "total"], "additionalProperties": False}
@@ -99,7 +98,7 @@ def test_completion_text_handles_strings_and_chat_messages():
 
 
 def test_the_reward_function_scores_each_completion_with_its_own_row():
-    from train.rl_prompts import AnswerSpec, wrap_schema
+    from train.examples.answer_format import AnswerSpec, wrap_schema
     spec = AnswerSpec("value", "confidence", "percent", None, "rotation")
     schema = wrap_schema(SCHEMA, spec)
     states = json.dumps({"name": "answerable", "total": "answerable"})
@@ -137,7 +136,7 @@ def _plain_rows(n=3):
 
 
 def test_the_tracker_scores_like_the_plain_function_and_keeps_every_component():
-    from train.rl import RewardTracker
+    from train.rl.cli import RewardTracker
     tracker = RewardTracker()
     cols = _plain_rows(3)
     completions = [json.dumps(REF), json.dumps({"name": "Ana Lopes", "total": 12.5}), "not json"]
@@ -167,7 +166,7 @@ from pathlib import Path  # noqa: E402
 
 
 def test_the_recorder_writes_history_reports_the_adapter_state_and_pushes_each_save(tmp_path):
-    from train.rl import RewardTracker, RLCheckpointRecorder
+    from train.rl.cli import RewardTracker, RLCheckpointRecorder
     tracker, hub, saved = RewardTracker(), FakeHub(), []
     recorder = RLCheckpointRecorder(tmp_path / "out", prefix="rl", tracker=tracker, hub=hub,
                                     run_config={"lr": 5e-6, "hub_token": "no"}, lineage=lambda: [{"path": "sft.pt", "r": 16, "alpha": 32}],
@@ -189,13 +188,13 @@ def test_the_recorder_writes_history_reports_the_adapter_state_and_pushes_each_s
     report = json.loads((tmp_path / "out" / "reports" / "rl_step_0000004" / "metrics.json").read_text())
     assert report["kind"] == "rl" and report["lineage"][0]["path"] == "sft.pt" and "hub_token" not in report["run"]
     assert (tmp_path / "out" / "reports" / "index.md").exists() and hub.closed
-    from train.ckpt_report import load_history
+    from train.evaluation.ckpt_report import load_history
     history = load_history(tmp_path / "out" / "metrics.jsonl")
     assert "train/reward" in history and "reward/content" in history and "train/note" not in history
 
 
 def test_a_failing_upload_or_report_never_stops_the_run(tmp_path):
-    from train.rl import RLCheckpointRecorder
+    from train.rl.cli import RLCheckpointRecorder
     checkpoint = tmp_path / "c"
     checkpoint.mkdir()
     for hub, reports in ((FakeHub(fail=True), True), (None, True)):
@@ -209,7 +208,7 @@ def test_a_failing_upload_or_report_never_stops_the_run(tmp_path):
 def test_the_trainer_callback_feeds_the_recorder_on_the_main_process_only(tmp_path):
     import types
 
-    from train.rl import make_trainer_callback
+    from train.rl.cli import make_trainer_callback
 
     class Spy:
         def __init__(self):
@@ -238,8 +237,8 @@ def test_load_wrapper_merges_the_earlier_adapter_and_attaches_a_new_lora(monkeyp
     import torch
 
     from tests.test_continue_lora import Inner, X, _randomise_adapter, _wrapper
-    from train import rl
-    from train.model import DeepSeekOCR
+    from train.rl import cli as rl
+    from train.training.model import DeepSeekOCR
 
     torch.manual_seed(0)
     base = Inner()
@@ -266,21 +265,21 @@ def test_load_wrapper_merges_the_earlier_adapter_and_attaches_a_new_lora(monkeyp
 
 
 def test_the_rl_commands_default_to_per_save_folders_and_an_rl_prefix():
-    from train import rl
+    from train.rl import cli as rl
     args = rl.parse_args(["train", "--data", "d"])
     assert args.state_prefix is None and args.reports is True and args.hub_every_save is True and args.same_adapter is False
     assert rl.parse_args(["check", "--data", "d", "--lora-r", "4"]).lora_r == 4
 
 
 def test_epochs_replace_the_step_limit():
-    from train import rl
+    from train.rl import cli as rl
     assert rl.trl_max_steps(rl.parse_args(["train", "--data", "d", "--max-steps", "30"])) == 30
     five = rl.parse_args(["train", "--data", "d", "--epochs", "5"])
     assert five.epochs == 5 and rl.trl_max_steps(five) == -1
 
 
 def test_eligible_anchors_take_only_extracted_high_confidence_fields_with_their_printed_text():
-    from train.rl import eligible_anchors
+    from train.rl.cli import eligible_anchors
     record = {"fields": [
         {"section": "s", "name": "date", "raw_value": "6/30/17", "normalized_value": "2017-06-30", "status": "extracted",
          "confidence": "high"},
@@ -301,7 +300,7 @@ def test_only_the_eligible_fields_are_masked_and_the_guard_counters_are_kept(tmp
 
 
 def test_the_preview_page_shows_every_field_with_its_state(tmp_path):
-    from train.rl import write_preview
+    from train.rl.cli import write_preview
     rows = build_rich(tmp_path, [rich_item(i) for i in range(6)])
     write_rows(rows, tmp_path)
     (tmp_path / "build_stats.json").write_text(json.dumps({"examples": 6}))
@@ -311,7 +310,7 @@ def test_the_preview_page_shows_every_field_with_its_state(tmp_path):
 
 
 def test_build_leaves_out_the_excluded_languages(monkeypatch, tmp_path):
-    from train import rl
+    from train.rl import cli as rl
     seen = {}
 
     class Dataset:
@@ -323,7 +322,7 @@ def test_build_leaves_out_the_excluded_languages(monkeypatch, tmp_path):
         def __len__(self):
             return 0
 
-    monkeypatch.setattr("train.dataset.DocumentDataset", Dataset)
+    monkeypatch.setattr("train.examples.dataset.DocumentDataset", Dataset)
     rl.main(["build", "--root", "x", "--out", str(tmp_path), "--exclude-languages", "de"])
     assert seen["exclude_languages"] == ["de"]
     assert rl.parse_args(["build", "--root", "x", "--out", "y"]).exclude_languages is None
@@ -343,8 +342,8 @@ class _Answers:
 
 
 def test_eval_scores_generated_answers_and_zeroes_cut_off_and_invalid_ones(tmp_path):
-    from train.rl import evaluate_rows
-    from train.rl_checks import oracle_answer
+    from train.rl.cli import evaluate_rows
+    from train.rl.checks import oracle_answer
     rows = build_rich(tmp_path, [rich_item(i) for i in range(3)])
     perfect = [oracle_answer(r) for r in rows]
     best = evaluate_rows(rows, tmp_path, _Answers(perfect, [False] * 3), None, 99, tmp_path / "best")
@@ -359,8 +358,8 @@ def test_eval_scores_generated_answers_and_zeroes_cut_off_and_invalid_ones(tmp_p
 
 
 def test_eval_counts_the_rows_that_are_too_long(tmp_path):
-    from train.rl import evaluate_rows
-    from train.rl_checks import oracle_answer
+    from train.rl.cli import evaluate_rows
+    from train.rl.checks import oracle_answer
     rows = build_rich(tmp_path, [rich_item(i) for i in range(2)])
     lengths = iter([False, True])
     evaluator = _Answers([oracle_answer(rows[1])], [False], fits=lambda *a: next(lengths))
@@ -369,10 +368,10 @@ def test_eval_counts_the_rows_that_are_too_long(tmp_path):
 
 
 def test_the_eval_command_builds_the_model_from_the_sft_config_and_loads_the_checkpoint(monkeypatch, tmp_path):
-    from train import rl
-    from train.gen_eval import GenerationEvaluator
-    from train.model import DeepSeekOCR
-    from train.rl_checks import oracle_answer
+    from train.rl import cli as rl
+    from train.evaluation.gen_eval import GenerationEvaluator
+    from train.training.model import DeepSeekOCR
+    from train.rl.checks import oracle_answer
     rows = build_rich(tmp_path, [rich_item(i) for i in range(2)])
     write_rows(rows, tmp_path)
     seen = {}
@@ -389,7 +388,8 @@ def test_the_eval_command_builds_the_model_from_the_sft_config_and_loads_the_che
                                                                  answers.answers[:len(items)])[1])
     rl.main(["eval", "--data", str(tmp_path), "--checkpoint", "c.pt", "--config", "config/train_a100.yaml",
              "--out", str(tmp_path / "out"), "--max-examples", "1"])
-    assert seen["checkpoint"] == "c.pt" and seen["r"] == 128
+    from train.training.config import load_config
+    assert seen["checkpoint"] == "c.pt" and seen["r"] == load_config("train_a100")["lora_r"]
     assert json.loads((tmp_path / "out" / "metrics.json").read_text())["examples"] == 1
 
 
@@ -410,7 +410,7 @@ def test_draws_that_share_an_id_keep_their_own_image(tmp_path):
 
 
 def test_a_dataset_build_reads_each_original_page_once_and_keeps_the_order(monkeypatch, tmp_path):
-    from train import rl
+    from train.rl import cli as rl
     reads = []
     monkeypatch.setattr(rl, "rapidocr_lines", lambda image: reads.append(1) or RICH_LINES)
     monkeypatch.setattr(rl, "rapidocr_text", _reads)
@@ -424,7 +424,7 @@ def test_a_dataset_build_reads_each_original_page_once_and_keeps_the_order(monke
 
 
 def test_a_page_without_a_masked_field_is_not_read_again(monkeypatch, tmp_path):
-    monkeypatch.setattr("train.rl_data.PAGE_DAMAGE_P", 0.0)          # a damaged page is read again, on purpose
+    monkeypatch.setattr("train.rl.data.PAGE_DAMAGE_P", 0.0)          # a damaged page is read again, on purpose
 
     def never(image):
         raise AssertionError("no OCR needed")
@@ -434,7 +434,7 @@ def test_a_page_without_a_masked_field_is_not_read_again(monkeypatch, tmp_path):
 
 
 def test_the_build_options_default_to_the_cpu_and_the_small_model():
-    from train import rl
+    from train.rl import cli as rl
     args = rl.parse_args(["build", "--root", "x", "--out", "y"])
     assert (args.workers, args.ocr_model, args.ocr_device) == (None, "small", "cpu")
     assert rl.default_workers("cuda", 2) <= 4
@@ -447,8 +447,8 @@ def _vision_wrapper(monkeypatch, tmp_path, *flags):
     import torch
 
     from tests.test_continue_lora import Inner, _randomise_adapter, _wrapper
-    from train import rl
-    from train.model import DeepSeekOCR
+    from train.rl import cli as rl
+    from train.training.model import DeepSeekOCR
 
     torch.manual_seed(0)
     base = Inner()
@@ -485,7 +485,7 @@ def test_without_train_vision_the_vision_side_stays_frozen(monkeypatch, tmp_path
 
 
 def test_train_vision_defaults_to_language_plus_vision_targets(monkeypatch, tmp_path):
-    from train.model import VISION_LORA_TARGETS, DeepSeekOCR
+    from train.training.model import VISION_LORA_TARGETS, DeepSeekOCR
     seen = []
     real = DeepSeekOCR.add_lora
     monkeypatch.setattr(DeepSeekOCR, "add_lora", lambda self, **kw: (seen.append(kw.get("target_modules")), real(self, **{**kw, "target_modules": ["proj"]}))[1])
@@ -494,14 +494,13 @@ def test_train_vision_defaults_to_language_plus_vision_targets(monkeypatch, tmp_
 
 
 def test_the_vision_lora_regex_matches_the_vision_encoder_and_projector_but_not_the_sam_encoder():
-    import collections
     import re
 
     import torch
     from transformers import DeepseekOcr2Config
     from transformers.models.deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2VisionModel
 
-    from train.model import LORA_TARGETS, VISION_LORA_TARGETS
+    from train.training.model import LORA_TARGETS, VISION_LORA_TARGETS
     with torch.device("meta"):
         tower = DeepseekOcr2VisionModel(DeepseekOcr2Config().vision_config)
     names = ["model.vision_tower." + n for n, m in tower.named_modules() if isinstance(m, torch.nn.Linear)]

@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from train.rl_prompts import AnswerSpec, wrap_answer, wrap_schema
-from train.rl_reward import aggregate, reward_rl, score_rl
+from train.examples.answer_format import AnswerSpec, wrap_schema
+from train.rl.reward import aggregate, reward_rl, score_rl
 
 SCHEMA = {"type": "object", "properties": {"total": {"type": ["number", "null"]},
                                            "name": {"type": ["string", "null"]},
@@ -109,7 +109,7 @@ def test_aggregate_reports_rates_and_auroc():
 
 
 def test_the_readable_despite_mask_rate_is_reported():
-    from train.rl_reward import history_metrics
+    from train.rl.reward import history_metrics
     rows = [r(out(name=("ana", 60))), r(out(name=(None, 5)))]
     assert aggregate(rows)["per_state"]["must_abstain"]["readable_rate"] == 0.5
     assert history_metrics(rows)["behaviour/readable_despite_mask_must_abstain"] == 0.5
@@ -117,7 +117,7 @@ def test_the_readable_despite_mask_rate_is_reported():
 
 def _field(value, confidence, state="must_abstain", damaged=False, plain=False):
     """Score of a one-field answer. `confidence` is on the 0-1 scale."""
-    from train.rl_prompts import AnswerSpec
+    from train.examples.answer_format import AnswerSpec
     spec = None if plain else AnswerSpec("value", "confidence", "unit", None, None)
     answer = {"name": value} if plain else {"name": {"value": value, "confidence": confidence}}
     if confidence is None and not plain:
@@ -186,7 +186,7 @@ def test_a_missing_or_unreadable_confidence_is_the_worst_brier_score():
 
 
 def test_the_numeric_scales_are_split_into_the_three_bands():
-    from train.rl_reward import confidence_band
+    from train.rl.reward import confidence_band
     assert [confidence_band(x) for x in (0.0, 0.4, 0.41, 0.75, 0.76, 1.0)] == ["low", "low", "medium", "medium",
                                                                               "high", "high"]
 
@@ -237,14 +237,14 @@ def test_only_a_bare_json_answer_counts_for_the_reward():
 
 
 def test_correct_means_the_same_in_the_reward_the_brier_score_and_the_calibration_rows():
-    from train.rl_reward import CORRECT_CREDIT, is_correct
+    from train.rl.reward import CORRECT_CREDIT, is_correct
     near = _field("Ana Lopes", HIGH, "answerable")                      # close, not the same
     assert not is_correct(0.9) and is_correct(CORRECT_CREDIT)
     assert near["confidence_rows"] == [(HIGH, 0)] and near["parts"]["calibration"] == pytest.approx(1 - brier(HIGH, 0))
 
 
 def test_violations_and_the_mean_confidence_are_reported():
-    from train.rl_reward import history_metrics
+    from train.rl.reward import history_metrics
     out = history_metrics([_field(WRONG, HIGH, "partial", damaged=True), _field(RIGHT, LOW, "partial", damaged=True),
                            _field(None, LOW), _field(WRONG, LOW), _field(None, HIGH)])
     assert out["behaviour/violation_rate_damaged"] == pytest.approx(0.5)       # a confident wrong value

@@ -1,12 +1,12 @@
 """Loss curves and the other metrics of a finished (or running) training run, from its log or its TensorBoard files.
 
-    python -m train.report train.log                              # prints a summary, writes report.png
-    python -m train.report train.log --out run1.png --smooth 10
-    python -m train.report --tb checkpoints/lora_run/tb           # from TensorBoard's own event files
+    python -m train.evaluation.report train.log                              # prints a summary, writes report.png
+    python -m train.evaluation.report train.log --out run1.png --smooth 10
+    python -m train.evaluation.report --tb checkpoints/lora_run/tb           # from TensorBoard's own event files
 
 In a notebook:
 
-    from train.report import load, summarise, plot
+    from train.evaluation.report import load, summarise, plot
     steps, vals = load("train.log")
     print(summarise(steps, vals)); plot(steps, vals, "report.png")
 

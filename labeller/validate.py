@@ -11,8 +11,6 @@ from jsonschema import Draft202012Validator
 from .schemas import (
     STAGE1_RESPONSE_SCHEMA,
     STAGE1_V2_RESPONSE_SCHEMA,
-    STAGE2_RESPONSE_SCHEMA,
-    STAGE2_V3_RESPONSE_SCHEMA,
     stage2_schema,
     CHART_TYPES,
     TREND_CHART_TYPES,

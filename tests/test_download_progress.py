@@ -8,7 +8,7 @@ from PIL import Image
 
 from corpus import datasets as corpus_datasets
 from corpus.utils import Budget, safe_extract_zip
-from train.metrics import MetricLogger
+from train.training.metrics import MetricLogger
 
 
 @pytest.fixture(autouse=True)

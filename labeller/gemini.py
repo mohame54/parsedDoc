@@ -28,24 +28,24 @@ def prepare_image(path: Path, scratch: Path, max_side: int = 0) -> tuple[Path, s
     with max_side an image whose longest side is larger is shrunk to a copy (smaller upload, same readable text)."""
     from PIL import Image
 
+    from corpus.images import needs_normalising, upright_rgb
+
     suffix = path.suffix.lower()
     mime = MIME_BY_SUFFIX.get(suffix)
     if mime == "application/pdf":
         return path, mime
-    if mime and not max_side:
-        return path, mime
-    scratch.mkdir(parents=True, exist_ok=True)
     with Image.open(path) as image:
         longest = max(image.size)
-        if mime and longest <= max_side:
+        if mime and (not max_side or longest <= max_side) and not needs_normalising(image):
             return path, mime
+        scratch.mkdir(parents=True, exist_ok=True)
         jpeg = suffix in (".jpg", ".jpeg")
         out = scratch / (f"{path.stem}.up.jpg" if jpeg else f"{path.stem}.png")
         if not out.exists():
-            picture = image.convert("RGB")
+            picture = upright_rgb(image)
             if max_side and longest > max_side:
                 scale = max_side / longest
-                picture = picture.resize((round(image.width * scale), round(image.height * scale)))
+                picture = picture.resize((round(picture.width * scale), round(picture.height * scale)))
             picture.save(out, quality=90) if jpeg else picture.save(out)
     return out, "image/jpeg" if out.suffix == ".jpg" else "image/png"
 

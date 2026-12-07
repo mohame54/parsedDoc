@@ -30,13 +30,15 @@ from typing import Callable
 import torch.distributed as dist
 
 from PIL import Image
+from corpus.images import load_page, page_size
 from corpus.progress import Progress
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler, Sampler, SequentialSampler
 
-from .degrade import degraded_size, plan_example, render, upright_turn
-from .gen_eval import schema_from_prompt
-from .rl_prompts import build_prompt, sample_spec, wrap_answer, wrap_schema
-from .processors import BaseCollator, BaseTransform, DatasetProcessor, NoFittingExample, SequenceTooLong
+from ..augment.degrade import degraded_size, plan_example, render, upright_turn, without_effects, COLOUR_LOSS, MARKS
+from ..evaluation.scoring import schema_from_prompt
+from .answer_format import build_prompt, sample_spec, wrap_answer, wrap_schema
+from .visual_attributes import absent_keep_rates
+from ..processors import BaseCollator, BaseTransform, DatasetProcessor, NoFittingExample, SequenceTooLong
 
 log = logging.getLogger("train.data")
 
@@ -71,7 +73,7 @@ class DocumentDataset(Dataset):
         self.epoch = 0
         self.redraw = (split == "train") if redraw_each_epoch is None else redraw_each_epoch
         self.fits = fits
-        self.augment, self.augment_p = augment, augment_p     # synthetic degradation (train/degrade.py); off by default
+        self.augment, self.augment_p = augment, augment_p     # synthetic degradation (train/augment/degrade.py); off by default
         self.extended_p = extended_p                          # share of schema extractions in the extended format
         self._draw_key: tuple[int, int] = (0, 0)
         self.dropped_examples = 0
@@ -90,6 +92,9 @@ class DocumentDataset(Dataset):
             self.records = [r for r in self.records if str(r.get("language") or "").lower() not in skip]
         if max_documents is not None:
             self.records = self.records[:max_documents]
+        if split == "train":                    # as many "no stamp" as "stamp"; val and test keep the real shares
+            keep = absent_keep_rates(self.records)
+            self.records = [dict(r, _keep_absent=keep) for r in self.records]
 
     def __len__(self) -> int:
         return len(self.records) * self.samples_per_document
@@ -117,7 +122,12 @@ class DocumentDataset(Dataset):
         if self.augment == "off" or self.augment_p <= 0:
             return None
         rng = random.Random(f"{self.seed}:{epoch}:{index}:{example['id']}:augment")
-        return plan_example(rng, self.augment, len(example["images"]), self.augment_p)
+        plan = plan_example(rng, self.augment, len(example["images"]), self.augment_p)
+        task = example.get("task")
+        # these answers list what is on the page (all the words, or every stamp and signature): add nothing to it
+        if plan is not None and task in ("ocr", "visual", "extract", "extract_to_schema", "checkbox_qa"):
+            plan = without_effects(plan, MARKS + (COLOUR_LOSS if task == "extract" else ()))
+        return plan
 
     def length_of(self, epoch: int, index: int, token_length: Callable[[list, str, str], int]) -> int:
         """Token length of what `__getitem__((epoch, index))` returns, without decoding any image: the same
@@ -137,8 +147,7 @@ class DocumentDataset(Dataset):
         sizes = []
         for rel in example["images"]:
             if rel not in self._sizes:
-                with Image.open(self.root / rel) as image:      # reads the header only, no decoding
-                    self._sizes[rel] = image.size
+                self._sizes[rel] = page_size(self.root / rel)    # reads the header only, no decoding
             sizes.append(self._sizes[rel])
         plan = self._plan(example, epoch, index)
         return sizes if plan is None else [degraded_size(w, h, info) for (w, h), info in zip(sizes, plan)]
@@ -198,8 +207,7 @@ class DocumentDataset(Dataset):
         return ok
 
     def _open(self, rel: str) -> Image.Image:
-        with Image.open(self.root / rel) as image:
-            return image.convert("RGB")
+        return load_page(self.root / rel)
 
 
 def collate(batch: list[dict]) -> dict[str, list]:

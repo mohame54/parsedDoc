@@ -6,6 +6,9 @@
 # and muon_lr: 1.0e-5 (the AdamW learning rate carries over with that adjustment).
 extends: train.yaml
 
+model:
+  train_vision: false          # this run is the language model only
+
 lora:
   enabled: false
 

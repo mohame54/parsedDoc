@@ -21,7 +21,7 @@ and each checkpoint folder holds:
     training_state.pt          weights + optimizer + scheduler + epoch / next batch, for `--resume hf://...`
                                (left out with state=False: smaller folders, but no resume from them)
     run_config.json            the command line, the step and the model id
-    metrics.json, report.md    the metrics report of this checkpoint (train/ckpt_report.py), with its graphs
+    metrics.json, report.md    the metrics report of this checkpoint (train/evaluation/ckpt_report.py), with its graphs
     loss.png, ...              (the graph files depend on the kind of training: SFT or RL)
 
 Uploads run in the background (`run_as_future`), and a failed upload is logged as a warning, never raised: a

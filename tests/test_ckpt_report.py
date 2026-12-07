@@ -1,12 +1,11 @@
 """Per-checkpoint reports: the right metrics for SFT and for RL, graphs written, and the comparison across checkpoints."""
 import json
 import math
-from pathlib import Path
 
 import pytest
 
-from train.ckpt_report import build_checkpoint_report, load_history, summarise, write_index
-from train.metrics import MetricLogger
+from train.evaluation.ckpt_report import build_checkpoint_report, load_history, summarise, write_index
+from train.training.metrics import MetricLogger
 
 
 def sft_history(steps=60):
@@ -128,7 +127,7 @@ def test_rl_reports_have_a_panel_per_reward_component_and_a_graph_for_the_final_
     out = build_checkpoint_report(hack_history(), 60, tmp_path / "rl_step_0000060", kind="rl")
     for name in ("reward.png", "reward_components.png", "hacking_watch.png", "behaviour.png"):
         assert (out / name).exists(), name
-    from train.rl_reward import WEIGHTS
+    from train.rl.reward import WEIGHTS
 
     import matplotlib.image as mpimg
     components = mpimg.imread(out / "reward_components.png")
@@ -138,7 +137,7 @@ def test_rl_reports_have_a_panel_per_reward_component_and_a_graph_for_the_final_
 
 
 def test_a_rising_reward_with_falling_accuracy_and_more_nulls_is_flagged(tmp_path):
-    from train.ckpt_report import reward_hacking_flags
+    from train.evaluation.ckpt_report import reward_hacking_flags
     flags = reward_hacking_flags(hack_history(), 60)
     assert any("exact accuracy" in f for f in flags) and any("nulls on readable fields" in f for f in flags)
     out = build_checkpoint_report(hack_history(), 60, tmp_path / "x", kind="rl")
@@ -148,7 +147,7 @@ def test_a_rising_reward_with_falling_accuracy_and_more_nulls_is_flagged(tmp_pat
 
 
 def test_no_flag_when_the_quality_measures_rise_with_the_reward(tmp_path):
-    from train.ckpt_report import reward_hacking_flags
+    from train.evaluation.ckpt_report import reward_hacking_flags
     healthy = hack_history(accuracy_slope=0.002, abstain_slope=-0.0005)
     assert reward_hacking_flags(healthy, 60) == []
     out = build_checkpoint_report(healthy, 60, tmp_path / "ok", kind="rl")
@@ -156,7 +155,7 @@ def test_no_flag_when_the_quality_measures_rise_with_the_reward(tmp_path):
 
 
 def test_the_watch_only_judges_a_rising_reward_and_needs_enough_points():
-    from train.ckpt_report import reward_hacking_flags
+    from train.evaluation.ckpt_report import reward_hacking_flags
     assert reward_hacking_flags(hack_history(reward_slope=-0.002), 60) == []      # a falling reward is not being gamed
     assert reward_hacking_flags(hack_history(reward_slope=0.0), 60) == []
     assert reward_hacking_flags(hack_history(steps=6), 6) == []                    # too little history to say
@@ -177,7 +176,7 @@ def test_the_index_does_not_star_a_flagged_checkpoint_while_a_clean_one_exists(t
 
 def test_exact_accuracy_is_measured_without_partial_credit():
     """A near miss earns some reward through partial credit; the exact-accuracy series must not count it."""
-    from train.rl_reward import history_metrics, score_rl
+    from train.rl.reward import history_metrics, score_rl
     reference = json.dumps({"name": "Ana Lopez", "total": 12.5})
     near = json.dumps({"name": "Ana Lopes", "total": 12.5})
     exact = json.dumps({"name": "Ana Lopez", "total": 12.5})

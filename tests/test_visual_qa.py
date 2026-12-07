@@ -1,8 +1,7 @@
 import random
 
-import pytest
 
-from train.derive import TASKS, derive
+from train.examples.derive import TASKS, derive
 from train.processors.mixture import PRESETS, DatasetProcessor
 
 

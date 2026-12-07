@@ -1,7 +1,7 @@
 """Inspect the export to choose a fixed image size and max_length before training.
 
-    uv run --extra train python -m train.stats data/export/unverified --merge vertical
-    uv run --extra train python -m train.stats data/export/unverified --model-id Qwen/Qwen2.5-VL-3B-Instruct \\
+    uv run --extra train python -m train.evaluation.stats data/export/unverified --merge vertical
+    uv run --extra train python -m train.evaluation.stats data/export/unverified --model-id Qwen/Qwen2.5-VL-3B-Instruct \\
         --merge vertical --image-size 896x1176
 
 Without --model-id it reports the images only (no tokenizer needed). With a model it also tokenises
@@ -10,8 +10,6 @@ fit a given max_length, and suggests one (the 99th percentile rounded up to a mu
 """
 from __future__ import annotations
 
-import sys
-
 import argparse
 import json
 import math
@@ -19,11 +17,11 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from PIL import Image
+from corpus.images import page_size
 from corpus.logs import add_arguments, configure
 from corpus.progress import Progress
 
-from .processors import create_transform, merged_size, model_family
+from ..processors import create_transform, merged_size, model_family
 
 
 def _pct(values: list[float], q: float) -> float:
@@ -42,8 +40,7 @@ def image_report(root: Path, split: str, merge: str | None, multiple: int = 28, 
     for record in Progress(records, desc="measuring images", unit="doc", leave=False):
         sizes = []
         for rel in record["images"]:
-            with Image.open(root / rel) as image:
-                sizes.append(image.size)
+            sizes.append(page_size(root / rel))
         pages[len(sizes)] += 1
         if sizes:
             final.append(merged_size(sizes, merge))
@@ -72,8 +69,8 @@ def image_report(root: Path, split: str, merge: str | None, multiple: int = 28, 
 def length_report(root: Path, split: str, transform, samples: int = 300, max_length: int | None = None,
                   preset: str = "structured") -> dict:
     """Tokenised length (image tokens included) of real examples drawn the way training draws them."""
-    from .dataset import DocumentDataset
-    from .processors import DatasetProcessor
+    from ..examples.dataset import DocumentDataset
+    from ..processors import DatasetProcessor
     transform.fixed_length, transform.max_length = False, None   # measure, do not pad or reject
     dataset = DocumentDataset(root, split, DatasetProcessor(preset=preset), samples_per_document=max(1, samples // 8))
     by_task: dict[str, list[int]] = {}

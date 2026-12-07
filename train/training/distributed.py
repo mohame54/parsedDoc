@@ -1,6 +1,6 @@
 """Process-group setup, precision choice and the DDP / FSDP2 specific wrapping for SFT.
 
-Everything strategy-specific lives here so `train/sft.py` stays one loop:
+Everything strategy-specific lives here so `train/training/sft.py` stays one loop:
     single  -> model on one device, no wrapper
     ddp     -> DistributedDataParallel (full replica per rank; works with QLoRA)
     fsdp2   -> torch.distributed.fsdp.fully_shard (per-parameter shards; not for QLoRA)

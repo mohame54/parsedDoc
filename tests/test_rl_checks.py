@@ -1,4 +1,4 @@
-"""The preflight checks of train/rl.py: they pass on good data and fail on each risk they are meant to catch."""
+"""The preflight checks of train/rl/cli.py: they pass on good data and fail on each risk they are meant to catch."""
 import copy
 import dataclasses
 import json
@@ -7,9 +7,9 @@ import types
 import pytest
 import torch
 
-from tests.test_rl import build, build_rich, item, rich_item
-from train import rl_checks
-from train.rl import reward_function
+from tests.test_rl import build_rich, rich_item
+from train.rl import checks as rl_checks
+from train.rl.cli import reward_function
 
 
 @pytest.fixture()

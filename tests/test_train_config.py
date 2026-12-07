@@ -2,7 +2,7 @@
 import pytest
 import yaml
 
-from train.config import CONFIG_DIR, SECTIONS, load_config
+from train.training.config import CONFIG_DIR, SECTIONS, load_config
 from train.train import parse_args
 
 
@@ -104,7 +104,7 @@ def test_shipped_defaults_follow_the_documented_recipe():
 
 def test_the_scheduler_warms_up_decays_and_moves_every_param_group():
     import torch
-    from train.optim import build_optimizer, build_scheduler
+    from train.training.optim import build_optimizer, build_scheduler
 
     layer = torch.nn.Linear(4, 4)
     named = [("layer.weight", layer.weight), ("layer.bias", layer.bias)]

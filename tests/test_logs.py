@@ -65,7 +65,6 @@ def test_chatty_library_lines_are_dropped_unless_debug(tmp_path):
 
 def test_progress_modes_choose_between_log_lines_and_plain_bars(caplog):
     import logging as _logging
-    from corpus import progress
     from corpus.progress import Progress, set_mode
 
     caplog.set_level(_logging.INFO)

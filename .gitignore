@@ -17,3 +17,4 @@ report/
 preview_*
 preview_*.png
 preview.html
+*.json

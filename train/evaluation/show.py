@@ -1,10 +1,10 @@
 """Look at what the model generated: the page, the request (with its schema), the reference and the model's answer.
 
-    python -m train.show checkpoints/lora_r32/generations/generations_step_0001374.jsonl --root data/export/unverified
-    python -m train.show FILE --root ROOT --task extract_to_schema --limit 5 --out look.html
-    python -m train.show FILE --text                 # print to the terminal instead of writing an HTML page
+    python -m train.evaluation.show checkpoints/lora_r32/generations/generations_step_0001374.jsonl --root data/export/unverified
+    python -m train.evaluation.show FILE --root ROOT --task extract_to_schema --limit 5 --out look.html
+    python -m train.evaluation.show FILE --text                 # print to the terminal instead of writing an HTML page
 
-The generations file is written by the generation check (`--gen-eval`, or `python -m train.gen_eval`). Files written
+The generations file is written by the generation check (`--gen-eval`, or `python -m train.evaluation.gen_eval`). Files written
 before this tool existed hold no prompt or image path; run the check again to get them.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import io
 import json
 from pathlib import Path
 
-from .gen_eval import extract_json, flatten
+from .scoring import extract_json, flatten
 
 
 def differences(prediction: str, reference: str, limit: int = 12) -> list[str]:
@@ -39,12 +39,16 @@ def pretty(text: str) -> str:
 
 
 def _thumb(path: Path, side: int = 900) -> str:
-    from PIL import Image
-    with Image.open(path) as image:
-        image = image.convert("RGB")
-        image.thumbnail((side, side))
-        buffer = io.BytesIO()
-        image.save(buffer, "JPEG", quality=80)
+    from corpus.images import load_page
+    return image_data_url(load_page(path), side)
+
+
+def image_data_url(image, side: int = 900) -> str:
+    """A PIL image as a small JPEG data URL, for the HTML pages."""
+    image = image.convert("RGB")
+    image.thumbnail((side, side))
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG", quality=80)
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 

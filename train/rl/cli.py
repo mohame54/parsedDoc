@@ -1,4 +1,4 @@
-"""GRPO with TRL on the extended schema-extraction format (train/rl_prompts.py), rewarded by train/rl_reward.py.
+"""GRPO with TRL on the extended schema-extraction format (train/examples/answer_format.py), rewarded by train/rl/reward.py.
 
     # 1. build the RL data once: masked + rotated + degraded pages, with the state of every field (runs OCR, slow)
     python -m train.rl build --root data/export/unverified --out data/rl --samples-per-document 4
@@ -38,11 +38,11 @@ from typing import Any, Callable, Iterable
 
 from corpus.progress import Progress
 
-from .gen_eval import schema_from_prompt, suspicious_reference
-from .hub import state_name
-from .metrics import HistoryLog
-from .rl_data import OCR_MODELS, build_example, configure_ocr, fetch_ocr_models, rapidocr_lines, rapidocr_text, require_cuda_ocr
-from .rl_reward import history_metrics, score_rl
+from ..evaluation.scoring import schema_from_prompt, suspicious_reference
+from ..training.hub import state_name
+from ..training.metrics import HistoryLog
+from .data import OCR_MODELS, build_example, configure_ocr, fetch_ocr_models, rapidocr_lines, rapidocr_text, require_cuda_ocr
+from .reward import history_metrics, score_rl
 
 log = logging.getLogger("train.rl")
 
@@ -291,7 +291,7 @@ class RLCheckpointRecorder:
                 self.save_adapter(checkpoint_dir / "adapter_state.pt", step)    # what `--init-from` loads later
             report = None
             if self.reports:
-                from .ckpt_report import build_checkpoint_report, write_index
+                from ..evaluation.ckpt_report import build_checkpoint_report, write_index
                 report = build_checkpoint_report(
                     self.history.history, step, self.out_dir / "reports" / name, kind="rl", name=name,
                     run_config=self.run_config, final=final, lineage=self.lineage() if self.lineage else None)
@@ -327,14 +327,13 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
                   max_completion_tokens: int, out_dir: Path) -> dict[str, Any]:
     """Generates an answer for every RL row and scores it the way training does. Writes `predictions.jsonl` and
     `metrics.json`. A cut-off answer scores as an invalid one; rows longer than the transform allows are counted."""
-    from PIL import Image
+    from corpus.images import load_page
 
-    from .rl_checks import oracle_answer
+    from .checks import oracle_answer
 
     items, used, too_long = [], [], 0
     for row in rows:
-        with Image.open(data_dir / row["image"]) as image:
-            page = image.convert("RGB")
+        page = load_page(data_dir / row["image"])
         label = oracle_answer(row)                   # only marks where the prompt ends; the model never sees it
         if not evaluator.transform.fits([page.size], row["prompt"], label):
             too_long += 1
@@ -344,7 +343,7 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
     if not used:
         raise SystemExit(f"no row to evaluate ({too_long} longer than max_length)")
     log.info("generating %d answers (%d row(s) longer than max_length left out)", len(items), too_long)
-    from . import distributed as dd
+    from ..training import distributed as dd
     share = list(range(dd.rank(), len(items), dd.world_size()))      # under torchrun every GPU takes every n-th example
     mine = evaluator.generate(model, [items[i] for i in share], budget=max_completion_tokens) if share else []
     mine_cut = list(evaluator.cut_off) if share else []
@@ -379,12 +378,12 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
-    from . import distributed as dd
-    from .gen_eval import GenerationEvaluator
-    from .model import DeepSeekOCR
-    from .processors import batch_adapter_for
-    from .train import build_transform, weights_dtype
-    from .train import parse_args as parse_train_args
+    from ..training import distributed as dd
+    from ..evaluation.gen_eval import GenerationEvaluator
+    from ..training.model import DeepSeekOCR
+    from ..processors import batch_adapter_for
+    from ..train import build_transform, weights_dtype
+    from ..train import parse_args as parse_train_args
 
     data_dir = Path(args.data)
     rows = load_rows(data_dir)[:args.max_examples]
@@ -410,8 +409,8 @@ def load_wrapper(args: argparse.Namespace, dtype: Any):
     """The model for GRPO. With `--sft-checkpoint` the earlier adapter (and the ones it sits on) is merged into the base
     and a NEW LoRA (--lora-r/--lora-alpha) is attached for this stage; `--same-adapter` instead keeps training the
     same adapter, which needs the same --lora-r as the checkpoint."""
-    from .hub import resolve_resume
-    from .model import VISION_LORA_TARGETS, DeepSeekOCR, parse_targets
+    from ..training.hub import resolve_resume
+    from ..training.model import VISION_LORA_TARGETS, DeepSeekOCR, parse_targets
 
     wrapper = DeepSeekOCR.from_pretrained(args.model_id, lang_trained=False, vision_trained=False, dtype=dtype)
     targets = args.lora_targets if args.lora_targets is not None else VISION_LORA_TARGETS if args.train_vision else None
@@ -447,10 +446,10 @@ def supported_kwargs(config_class: type, kwargs: dict[str, Any]) -> dict[str, An
 # ---- the commands --------------------------------------------------------------------------------------
 
 def cmd_build(args: argparse.Namespace) -> None:
-    from .dataset import DocumentDataset
-    from .processors import DatasetProcessor
+    from ..examples.dataset import DocumentDataset
+    from ..processors import DatasetProcessor
 
-    dataset = DocumentDataset(args.root, args.split, DatasetProcessor(tasks=["extract_to_schema"]),
+    dataset = DocumentDataset(args.root, args.split, DatasetProcessor(tasks=["extract_to_schema"], visual_attributes=False),
                               samples_per_document=args.samples_per_document, max_documents=args.max_documents,
                               seed=args.seed, exclude_languages=args.exclude_languages)
     out_dir = Path(args.out)
@@ -507,7 +506,7 @@ def write_preview(data_dir: Path, out: Path, n: int = 20, seed: int = 0) -> Path
 
 def _leaf(tree: Any, path: str) -> Any:
     """The value at a `flatten` path in the plain reference (best effort: list items are shown as their path)."""
-    from .gen_eval import flatten
+    from ..evaluation.scoring import flatten
     return flatten(tree).get(path, "")
 
 
@@ -521,7 +520,7 @@ def _dtype(args: argparse.Namespace):
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    from . import rl_checks
+    from . import checks as rl_checks
 
     data_dir = Path(args.data)
     rows = load_rows(data_dir) if (data_dir / "rl.jsonl").exists() else []
@@ -535,7 +534,7 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 
 def cmd_train(args: argparse.Namespace) -> None:
-    from . import rl_checks
+    from . import checks as rl_checks
     rows = load_rows(Path(args.data))
     if not args.skip_checks:
         checks = rl_checks.preflight(rows, Path(args.data), args.max_completion_tokens, args.batch_size,
@@ -548,7 +547,7 @@ def cmd_train(args: argparse.Namespace) -> None:
     from transformers import AutoProcessor
     from trl import GRPOConfig, GRPOTrainer                         # TRL: imported here so the rest runs without it
 
-    from .hub import HubPusher
+    from ..training.hub import HubPusher
 
     data_dir = Path(args.data)
     dataset = Dataset.from_list([to_dataset_row(r, data_dir) for r in rows])
@@ -630,7 +629,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--split", default="train")
     b.add_argument("--exclude-languages", nargs="*", default=None,
                    help="language codes left out, as in the SFT config (e.g. de)")
-    b.add_argument("--level", choices=["soft", "strong"], default="strong", help="degradation level (train/degrade.py)")
+    b.add_argument("--level", choices=["soft", "strong"], default="strong", help="degradation level (train/augment/degrade.py)")
     b.add_argument("--p-degrade", type=float, default=0.8, help="share of examples that get rotation / noise / blur")
     b.add_argument("--p-clean", type=float, default=0.1,
                    help="share of examples with no field masked (the page may still be turned and degraded)")

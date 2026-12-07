@@ -6,9 +6,9 @@ import random
 import pytest
 from PIL import Image
 
-from train.degrade import upright_turn
-from train.gen_eval import schema_from_prompt, schema_score
-from train.rl_data import MASKS, build_example, localise, mask_region
+from train.augment.degrade import upright_turn
+from train.evaluation.scoring import schema_from_prompt, schema_score
+from train.rl.data import MASKS, build_example, localise, mask_region
 
 SCHEMA = {"type": "object", "properties": {"name": {"type": ["string", "null"]},
                                            "date": {"type": ["string", "null"]},
@@ -105,7 +105,7 @@ def test_the_same_seed_gives_the_same_example():
 def test_rapidocr_reads_a_rendered_line_and_gives_its_box():
     from PIL import ImageDraw, ImageFont
 
-    from train.rl_data import rapidocr_lines
+    from train.rl.data import rapidocr_lines
     img = Image.new("RGB", (400, 120), "white")
     try:
         font = ImageFont.load_default(size=28)
@@ -130,7 +130,7 @@ import collections
 
 from PIL import ImageChops, ImageDraw
 
-from train.rl_data import localise as _localise, still_readable
+from train.rl.data import localise as _localise, still_readable
 
 
 def striped_page():
@@ -225,7 +225,7 @@ def test_near_matching_forgives_one_garbled_character_but_not_short_values():
 
 def _only(monkeypatch, kind):
     """Every mask drawn is `kind`."""
-    monkeypatch.setattr("train.rl_data._pick_mask", lambda rng: kind)
+    monkeypatch.setattr("train.rl.data._pick_mask", lambda rng: kind)
 
 
 def _build(text, **kw):
@@ -263,7 +263,7 @@ def test_a_damaged_value_ocr_still_reads_stays_answerable(monkeypatch, kind):
 
 @pytest.mark.parametrize("kind, state", [("mild", "partial"), ("medium", "partial"), ("severe", "must_abstain")])
 def test_each_severity_gets_its_label_when_ocr_reads_the_rest_of_the_page(monkeypatch, kind, state):
-    import train.rl_data as rl_data
+    import train.rl.data as rl_data
     _only(monkeypatch, kind)
     real = rl_data.still_readable
     # three located fields; OCR reads every one of them except the name
@@ -296,7 +296,7 @@ def test_pages_that_are_not_degraded_are_never_damaged():
 
 
 def test_the_mask_shares_cover_every_mask():
-    from train.rl_data import MASK_STATE, MASK_TAG, MASK_WEIGHTS, _pick_mask
+    from train.rl.data import MASK_STATE, MASK_TAG, MASK_WEIGHTS, _pick_mask
     assert len(MASK_WEIGHTS) == len(MASKS) and sum(MASK_WEIGHTS) == pytest.approx(1.0)
     assert set(MASK_STATE) == set(MASK_TAG) == set(MASKS)
     rng = random.Random(0)
@@ -306,7 +306,7 @@ def test_the_mask_shares_cover_every_mask():
 
 
 def test_a_hidden_total_that_the_visible_amounts_add_up_to_is_inferable():
-    from train.rl_data import inferable, visible_numbers
+    from train.rl.data import inferable, visible_numbers
     page_text = "SUB-TOTAL  TAX $3,251.89  AMOUNT $36641.00  TIP 5.00"
     assert 36641.0 in visible_numbers([page_text]) and 3251.89 in visible_numbers([page_text])
     assert inferable("39892.89", [page_text])                        # 36641.00 + 3251.89
@@ -318,13 +318,13 @@ def test_a_hidden_total_that_the_visible_amounts_add_up_to_is_inferable():
 
 
 def test_an_option_with_a_box_is_inferable_but_plain_text_is_not():
-    from train.rl_data import inferable
+    from train.rl.data import inferable
     assert inferable("☑winter semester", [""]) and inferable("□ intermediate (b1, b2)", [""])
     assert not inferable("winter semester", [""])
 
 
 def test_a_hidden_field_that_can_be_worked_out_is_partial_not_must_abstain(monkeypatch):
-    import train.rl_data as rl_data
+    import train.rl.data as rl_data
     _only(monkeypatch, "bar")
     monkeypatch.setattr(rl_data, "localise", lambda needles, lines, stats=None: {p: [20, 20, 160, 44] for p in needles})
     visible = "Ana Lopez 2017-06-30 7.0 3.1"                          # nothing visible adds up to the hidden total 12.5

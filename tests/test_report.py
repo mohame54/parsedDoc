@@ -1,7 +1,7 @@
 """Reading a training log back: the points, the validation losses, the summary and the plot."""
 import pytest
 
-from train.report import load, main, parse_log, plot, summarise
+from train.evaluation.report import load, main, parse_log, plot, summarise
 
 LOG = """\
 23:00:00 INFO validation loss 1.2000 at step 0 (30 batches, 20 s)

@@ -114,7 +114,7 @@ until Stage 2 is run again on them.
 and `table_qa` (a cell looked up by row and column, the row with the highest value, the number of rows) are computed from
 the labels, so their answers are exact. Descriptions that already give the state away, duplicates, tables with spans
 and non-numeric columns are skipped. They belong to the `visual` preset, which `--train-vision` selects unless you pass
-`--preset` (or set `data.preset` in the YAML); LoRA-only runs keep `structured`. `python -m train.stats ROOT --preset
+`--preset` (or set `data.preset` in the YAML); LoRA-only runs keep `structured`. `python -m train.evaluation.stats ROOT --preset
 visual` shows the mix. The amount of chart data (about 300 ChartQA images) is unchanged: upweighting repeats those images,
 so add another chart source before relying on chart reasoning.
 
@@ -466,15 +466,26 @@ and on the OCR text after `labeller ocr`. Stage 1's own `language` code is then 
 
 ## Training (`train/`)
 
+```text
+train/
+├── train.py          the SFT command line (python -m train.train)
+├── augment/          page degradation: degrade.py (levels, scenarios), effects.py, preview.py
+├── examples/         export -> training examples: dataset, derive, describe, render, answer_format
+├── processors/       examples -> model inputs
+├── training/         SFT loop, model, optimizer, distributed, config, metrics, hub
+├── evaluation/       gen_eval, scoring, report, ckpt_report, show, stats
+└── rl/               GRPO (python -m train.rl): cli, data, reward, checks
+```
+
 ```bash
-uv run --extra train python -m train.stats data/export/unverified --model-id deepseek-community/DeepSeek-OCR-2   # lengths first
+uv run --extra train python -m train.evaluation.stats data/export/unverified --model-id deepseek-community/DeepSeek-OCR-2   # lengths first
 uv run --extra train python -m train.train --config config/train.yaml                  # the whole run from one file
 uv run --extra train python -m train.train --config train_qlora --epochs 3 --batch-tokens 4800   # a flag changes one thing
 ```
 
 **Which checkpoint.** Training uses transformers' own `DeepseekOcr2ForConditionalGeneration`, whose converted weights
 are `deepseek-community/DeepSeek-OCR-2`. The original `deepseek-ai/DeepSeek-OCR-2` repo ships custom code and
-does not load into the native class. The tokenizer is the same, so `train.stats` numbers do not change.
+does not load into the native class. The tokenizer is the same, so `train.evaluation.stats` numbers do not change.
 `train.processors.deepseek_v2_batch_adapter` maps the loader's batch to the model's arguments (`pixel_values`,
 `pixel_values_local`, `num_local_patches`); its token counts and pixels match `DeepseekOcr2Processor`.
 
@@ -553,8 +564,8 @@ folder down and run `tensorboard --logdir <folder>` locally, or open a tunnel to
 **After (or during) a run, without a TensorBoard server** (for example on Kaggle, where ports are not reachable):
 
 ```bash
-python -m train.report train.log                         # a summary, and report.png with six panels
-python -m train.report --tb checkpoints/lora_run/tb      # the same from TensorBoard's event files
+python -m train.evaluation.report train.log                         # a summary, and report.png with six panels
+python -m train.evaluation.report --tb checkpoints/lora_run/tb      # the same from TensorBoard's event files
 ```
 
 The panels are the training loss (raw and smoothed) with the validation loss, the gradient norm, the learning rate,
@@ -562,7 +573,7 @@ the peak GPU memory, tokens per second and the micro-batch size. The summary lis
 best validation loss and its step, skipped steps, and plain-language warnings (overfitting, validation loss no lower
 than at the start, every gradient clipped, `nan`). It needs only matplotlib (and tensorboard for `--tb`).
 
-### Does the model generate correct data? (`train/gen_eval.py`)
+### Does the model generate correct data? (`train/evaluation/gen_eval.py`)
 
 The validation loss is teacher-forced: the model sees the reference up to each token. The generation check runs the
 model as it is used: page and prompt in, the answer generated, then compared with the reference. It is what shows
@@ -570,8 +581,8 @@ that extracted fields are right, and that the JSON parses.
 
 ```bash
 # a saved checkpoint, and the base model without the adapter for comparison (same --config as the training run)
-python -m train.gen_eval --config config/train.yaml --checkpoint checkpoints/lora_run/final_0000612.pt
-python -m train.gen_eval --config config/train.yaml --no-adapter
+python -m train.evaluation.gen_eval --config config/train.yaml --checkpoint checkpoints/lora_run/final_0000612.pt
+python -m train.evaluation.gen_eval --config config/train.yaml --no-adapter
 ```
 
 During training: `--gen-eval` (on in `config/train.yaml`) runs it before the first step (the base model) and at the end,
@@ -584,6 +595,34 @@ TensorBoard as `gen/score`, `gen/json_valid` and `gen/<task>`, and every generat
 Generation is slow compared with a loss pass (a full extraction is about 2,000 tokens, decoded one at a time), which is
 why it is limited to a few examples per task and to the start and end of a run. Examples whose reference is longer than
 `--gen-max-new-tokens` (2048) are left out, so the longest extractions are not covered unless you raise it.
+
+### What schema extraction asks (`train/examples/visual_attributes.py`)
+
+Besides the printed fields, `extract_to_schema` and `propose_schema` ask what has to be seen: `visual_findings`
+(signed, stamp, logo, ticked boxes) and `figure_N_insights` (chart type, key insight, trend, highest and lowest).
+They are built from the labelled visual elements and figures, so documents without those labels get text fields only.
+RL data stays text-only, because it checks fields with OCR.
+
+Most pages have no stamp or signature, so in training only some of the "no" answers are asked, until there are about as
+many as "yes". For validation, `python -m labeller.rebalance <export> --exclude-languages de` moves a few small
+document types from train to val until it can measure figures, signatures and stamps (`modal_app.py::data` runs it).
+
+### Real-world page damage (`train/augment/`)
+
+`augment: real` (the default in `config/train.yaml` and the A100 configs) puts `augment_p` of the training pages through
+one scenario: phone photo (angle, desk, bent paper, shadow, glare, blur, finger), scan (streaks, bleed-through, stamps),
+fax or photocopy, chat app (shrunk and re-saved) or screen photo (moiré). 30% of degraded pages are also turned by 90,
+180 or 270 degrees. Opaque things only cover blank areas, so the labels stay true. `soft` and `strong` are the older,
+simpler levels; RL data uses those. Validation during training stays clean.
+
+```bash
+python -m train.augment.preview data/pages          # contact sheet, render time and OCR recall per scenario
+# score a checkpoint on one kind of damage; compare with --degrade clean
+python -m train.evaluation.gen_eval --config config/train.yaml --checkpoint FILE --degrade turned
+```
+
+Pages are opened with `corpus/images.py` everywhere: phone photos are turned by their EXIF tag and transparent areas
+become white.
 
 ### Two GPUs (DDP), for example Kaggle's 2 x T4
 

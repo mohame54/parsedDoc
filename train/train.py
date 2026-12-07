@@ -4,11 +4,10 @@
     torchrun --nproc_per_node=4 -m train.train --root data --model-id deepseek-community/DeepSeek-OCR-2 --strategy fsdp2
 
 Note: the collator's keys are not yet mapped to the Hugging Face forward signature. Until a batch
-adapter is supplied for the target model, pass one through SFTConfig.batch_adapter (see train/sft.py).
+adapter is supplied for the target model, pass one through SFTConfig.batch_adapter (see train/training/sft.py).
 """
 from __future__ import annotations
 
-import sys
 
 import argparse
 import math
@@ -20,24 +19,24 @@ from transformers import AutoProcessor
 
 from corpus.logs import add_arguments, configure
 
-from . import distributed as dd
-from .config import check_choices, load_config
-from .hub import HubPusher, resolve_resume
-from .dataset import make_loader
-from .model import DeepSeekOCR, parse_targets
-from .optim import build_optimizer, build_scheduler
+from .training import distributed as dd
+from .training.config import check_choices, load_config
+from .training.hub import HubPusher, resolve_resume
+from .examples.dataset import make_loader
+from .training.model import DeepSeekOCR, parse_targets
+from .training.optim import build_optimizer, build_scheduler
 from .processors import DatasetProcessor, batch_adapter_for, create_transform, model_family
 log = logging.getLogger("train.sft")
-from .sft import SFTConfig, train_ddp, train_fsdp2, train_single
+from .training.sft import SFTConfig, train_ddp, train_fsdp2, train_single
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Supervised fine-tuning for DeepSeek-OCR. Settings come from the built-in defaults, then "
-                    "--config (a YAML file, see train/config.py), then these flags.")
+                    "--config (a YAML file, see train/training/config.py), then these flags.")
     p.add_argument("--config", default=None,
                    help="YAML file: a path, or a name in the config folder (config/train.yaml, train_qlora, ...)")
-    p.add_argument("--root", default=None, help="dataset root (see train/dataset.py)")
+    p.add_argument("--root", default=None, help="dataset root (see train/examples/dataset.py)")
     p.add_argument("--model-id", default=None)
     p.add_argument("--strategy", choices=["single", "ddp", "fsdp2"], default="single")
     p.add_argument("--preset", default=None,
@@ -45,7 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--descriptions", default=None,
                    help="attribute descriptions JSON from `labeller describe-collect` (templates are used without it)")
     p.add_argument("--max-length", type=int, default=None,
-                   help="drop examples longer than this many tokens (images included); see `python -m train.stats`")
+                   help="drop examples longer than this many tokens (images included); see `python -m train.evaluation.stats`")
     p.add_argument("--merge-pages", choices=["vertical", "horizontal", "grid"], default=None,
                    help="how a multi-page document becomes one image (DeepSeek-OCR defaults to grid)")
     p.add_argument("--ocr-mode", choices=["tiny", "small", "base", "large", "gundam"], default="base",
@@ -115,9 +114,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="use only the first N documents of the split (a quick overfit test)")
     p.add_argument("--samples-per-document", type=int, default=1,
                    help="examples drawn from each document per epoch (a different task / format each time)")
-    p.add_argument("--augment", choices=["off", "soft", "strong"], default="soft",
-                   help="how hard a degraded TRAINING page is hit (train/degrade.py): soft = small skew, noise, blur, "
-                        "JPEG; strong = quarter and free turns too. Validation is never degraded.")
+    p.add_argument("--augment", choices=["off", "soft", "strong", "real"], default="soft",
+                   help="how hard a degraded TRAINING page is hit (train/augment/degrade.py): soft = small skew, noise, blur, "
+                        "JPEG; strong = quarter and free turns too; real = quarter turns and one real-world scenario "
+                        "(phone photo, scan, fax, chat app, screen photo). Validation is never degraded.")
     p.add_argument("--augment-p", type=float, default=0.0,
                    help="share of training examples that get degraded, 0-1 (0.2 = a fifth of them, the rest stay "
                         "clean). 0 turns it off.")
@@ -133,7 +133,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lora-dropout", type=float, default=0.05)
     p.add_argument("--lora-targets", default=None,
                    help="regex or list of module names to adapt (default: the language model's attention and MLP "
-                        "projections, see train/model.py)")
+                        "projections, see train/training/model.py)")
     p.add_argument("--quant", choices=["4bit", "8bit"], default=None, help="QLoRA base weights (ddp or single only)")
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False,
                    help="torch.compile the language model (off by default: varying batch shapes make it recompile)")
@@ -154,7 +154,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="put before every checkpoint, report and hub folder name, to tell runs apart (sft_step_0000200, "
                         "rl_step_...). Default: the kind of training (sft); give '' for none")
     p.add_argument("--reports", action=argparse.BooleanOptionalAction, default=True,
-                   help="write a metrics report with graphs next to every checkpoint (train/ckpt_report.py)")
+                   help="write a metrics report with graphs next to every checkpoint (train/evaluation/ckpt_report.py)")
     p.add_argument("--gen-eval-at-save", action=argparse.BooleanOptionalAction, default=True,
                    help="validate and generate at every checkpoint, so each report has numbers from its own step")
     p.add_argument("--log-every", type=int, default=10)
@@ -217,7 +217,7 @@ def weights_dtype(args: argparse.Namespace, compute_dtype: torch.dtype) -> torch
 
 
 def build_transform(args: argparse.Namespace):
-    """The same transform settings `python -m train.stats` measures with, so its numbers apply here."""
+    """The same transform settings `python -m train.evaluation.stats` measures with, so its numbers apply here."""
     model_id = args.model_id
     if model_family(model_id) == "instruct":
         return create_transform(model_id, processor=AutoProcessor.from_pretrained(model_id, trust_remote_code=True),
@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
 
         gen_eval = None
         if args.gen_eval and (Path(args.root) / "val.jsonl").exists():
-            from .gen_eval import GenerationEvaluator
+            from .evaluation.gen_eval import GenerationEvaluator
             gen_eval = GenerationEvaluator(
                 args.root, transform, batch_adapter_for(args.model_id), samples_per_task=args.gen_samples_per_task,
                 preset=args.preset,
