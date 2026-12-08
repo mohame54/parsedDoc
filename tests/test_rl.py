@@ -598,3 +598,15 @@ def test_main_runs_the_command_it_parsed(monkeypatch, argv):
     monkeypatch.setattr(rl, f"cmd_{argv[0]}", lambda args: ran.append(args.command))
     rl.main(argv)
     assert ran == [argv[0]]
+
+
+def test_the_rl_model_takes_float_pixels_when_its_weights_are_half_precision():
+    import torch
+    from train.rl import cli as rl
+
+    model = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 2)).to(torch.bfloat16)
+    pixels = torch.zeros((1, 3, 4, 4), dtype=torch.float32)
+    with pytest.raises(RuntimeError):
+        model(pixels)
+    rl.accept_float_pixels(model)
+    assert model(pixels).dtype == torch.bfloat16

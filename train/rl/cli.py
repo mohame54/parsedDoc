@@ -465,7 +465,21 @@ def load_wrapper(args: argparse.Namespace, dtype: Any):
             wrapper.load_checkpoint(resolve_resume(args.sft_checkpoint, args.hub_token), map_location="cpu")
     # the language adapter, and with --train-vision the vision adapters too (only the adapters train, never the base weights)
     wrapper.apply_training(lang_trained=True, vision_trained=args.train_vision)
+    accept_float_pixels(wrapper.model)
     return wrapper
+
+
+def accept_float_pixels(model: Any) -> None:
+    """The processor makes float32 pixels and TRL generates outside autocast, so a bf16 model fails at its first
+    convolution. Every convolution (all on the vision side) casts what comes in to the type of its weights."""
+    from torch import nn
+
+    def cast(module: nn.Conv2d, inputs: tuple) -> tuple:
+        return (inputs[0].to(module.weight.dtype), *inputs[1:])
+
+    for module in model.modules():
+        if isinstance(module, nn.Conv2d):
+            module.register_forward_pre_hook(cast)
 
 
 def trl_max_steps(args: argparse.Namespace) -> int:
