@@ -610,3 +610,18 @@ def test_the_rl_model_takes_float_pixels_when_its_weights_are_half_precision():
         model(pixels)
     rl.accept_float_pixels(model)
     assert model(pixels).dtype == torch.bfloat16
+
+
+def test_the_same_seed_gives_the_same_new_weights():
+    import torch
+    from train.training.seed import seed_everything
+
+    def draw():
+        seed_everything(3)
+        return torch.nn.Linear(4, 4).weight.detach().clone()
+
+    first = draw()
+    torch.rand(5)                                   # anything drawn in between must not matter
+    assert torch.equal(first, draw())
+    seed_everything(4)
+    assert not torch.equal(first, torch.nn.Linear(4, 4).weight)

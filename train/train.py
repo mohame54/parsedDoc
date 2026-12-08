@@ -24,6 +24,7 @@ from .training.config import check_choices, load_config
 from .training.hub import HubPusher, resolve_resume
 from .examples.dataset import make_loader
 from .training.model import DeepSeekOCR, parse_targets
+from .training.seed import seed_everything
 from .training.optim import build_optimizer, build_scheduler
 from .processors import DatasetProcessor, batch_adapter_for, create_transform, model_family
 log = logging.getLogger("train.sft")
@@ -135,6 +136,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="regex or list of module names to adapt (default: the language model's attention and MLP "
                         "projections, see train/training/model.py)")
     p.add_argument("--quant", choices=["4bit", "8bit"], default=None, help="QLoRA base weights (ddp or single only)")
+    p.add_argument("--seed", type=int, default=0, help="new weights, dropout, shuffling and augmentation draws")
+    p.add_argument("--deterministic", action=argparse.BooleanOptionalAction, default=False,
+                   help="repeatable GPU operations as well (slower)")
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False,
                    help="torch.compile the language model (off by default: varying batch shapes make it recompile)")
     p.add_argument("--out-dir", default="checkpoints/sft")
@@ -232,6 +236,7 @@ def build_transform(args: argparse.Namespace):
 def main(argv: list[str] | None = None) -> dict[str, int] | None:
     args = parse_args(argv)
     configure(args)
+    seed_everything(args.seed, args.deterministic)
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True        # the fp32 parts (vision weights, optimizer maths) use tensor cores
         torch.backends.cudnn.allow_tf32 = True
@@ -256,7 +261,7 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
             pin_memory=torch.cuda.is_available(), persistent_workers=True,
             batch_tokens=args.batch_tokens, max_batch_size=args.max_batch_size, pad_multiple=args.pad_multiple,
             samples_per_document=args.samples_per_document, max_documents=args.max_documents, exclude_languages=args.exclude_languages,
-            augment=args.augment, augment_p=args.augment_p, extended_p=args.extended_p,
+            augment=args.augment, augment_p=args.augment_p, extended_p=args.extended_p, seed=args.seed,
         )
         if args.augment != "off" and args.augment_p > 0:
             log.info("synthetic degradation (%s) on %.0f%% of the training examples; validation stays clean",

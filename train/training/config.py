@@ -48,6 +48,7 @@ SECTIONS: dict[str, dict[str, str]] = {
                   "weight_decay": "weight_decay", "max_grad_norm": "max_grad_norm", "scheduler": "scheduler",
                   "warmup_ratio": "warmup_ratio", "min_lr_ratio": "min_lr_ratio"},
     "training": {"strategy": "strategy", "epochs": "epochs", "grad_accum": "grad_accum", "precision": "precision",
+                 "seed": "seed", "deterministic": "deterministic",
                  "compile": "compile", "max_steps": "max_steps", "chunked_loss": "chunked_loss",
                  "grad_checkpointing": "grad_checkpointing",
                  "eval": "eval", "eval_every": "eval_every", "gen_eval": "gen_eval",

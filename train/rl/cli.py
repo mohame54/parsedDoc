@@ -617,7 +617,9 @@ def cmd_train(args: argparse.Namespace) -> None:
 
     from ..processors import chat_processor
     from ..training.hub import HubPusher
+    from ..training.seed import seed_everything
 
+    seed_everything(args.seed, args.deterministic)          # before the model: the new LoRA draws its weights
     data_dir = Path(args.data)
     dataset = Dataset.from_list([to_dataset_row(r, data_dir) for r in rows])
     dataset = dataset.cast_column("image", HFImage())
@@ -743,7 +745,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     t.add_argument("--epochs", type=float, default=None,
                    help="passes over the RL data (TRL num_train_epochs); when set, --max-steps no longer stops the run")
     t.add_argument("--save-steps", type=int, default=100)
-    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--seed", type=int, default=0, help="new LoRA weights, shuffling and the sampled completions")
+    t.add_argument("--deterministic", action="store_true", help="repeatable GPU operations as well (slower)")
     t.add_argument("--ocr-mode", default="base", help="the DeepSeek-OCR resolution mode the SFT run used")
     t.add_argument("--skip-checks", action="store_true", help="do not run the preflight checks first")
     t.add_argument("--state-prefix", default=None,

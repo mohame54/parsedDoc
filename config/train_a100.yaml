@@ -70,6 +70,8 @@ optimizer:
 
 training:
   strategy: single             # one A100 80GB, no torchrun needed
+  seed: 0                      # new weights, dropout, shuffling, augmentation: the same seed repeats the run
+  deterministic: false         # true: repeatable GPU operations too, slower
   epochs: 4                    # the 10-epoch run had its best validation loss around epoch 2: pick the best checkpoint, not the last
   grad_accum: 4                # samples per step = grad_accum x samples per micro-batch (about 4 at 16k tokens): check the log, aim for ~64
   precision: bf16              # A100 supports bf16: no loss scaler, no fp16 overflow
