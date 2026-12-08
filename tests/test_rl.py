@@ -625,3 +625,17 @@ def test_the_same_seed_gives_the_same_new_weights():
     assert torch.equal(first, draw())
     seed_everything(4)
     assert not torch.equal(first, torch.nn.Linear(4, 4).weight)
+
+
+def test_every_log_step_prints_the_reward_parts(tmp_path, caplog):
+    from train.rl import cli as rl
+
+    class Tracker:
+        def drain(self):
+            return {"reward/content": 0.5, "reward/damaged": 0.25, "calibration/ece": 0.1}
+
+    recorder = rl.RLCheckpointRecorder(tmp_path, tracker=Tracker())
+    with caplog.at_level("INFO"):
+        recorder.on_log(3, {"reward": 0.4})
+    recorder.close()
+    assert "step 3 reward parts: content=0.500 damaged=0.250" in caplog.text and "ece" not in caplog.text

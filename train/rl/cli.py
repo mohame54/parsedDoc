@@ -33,6 +33,7 @@ import multiprocessing
 import os
 import random
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -309,8 +310,9 @@ class RLCheckpointRecorder:
 
     def __init__(self, out_dir: str | Path, prefix: str = "rl", tracker: RewardTracker | None = None, hub: Any = None,
                  run_config: dict[str, Any] | None = None, reports: bool = True, save_adapter: Callable | None = None,
-                 lineage: Callable[[], list] | None = None, initial_step: int = 0) -> None:
+                 lineage: Callable[[], list] | None = None, initial_step: int = 0, scalars: Any = None) -> None:
         self.out_dir, self.prefix, self.tracker, self.hub = Path(out_dir), prefix, tracker, hub
+        self.scalars = scalars                      # a TensorBoard writer: TRL itself only logs the total reward there
         self.run_config, self.reports, self.save_adapter, self.lineage = run_config, reports, save_adapter, lineage
         self.history = HistoryLog(self.out_dir / "metrics.jsonl", initial_step)
 
@@ -319,8 +321,16 @@ class RLCheckpointRecorder:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self.history.record(step, f"train/{key}", value)
         if self.tracker is not None:
-            for key, value in self.tracker.drain().items():
+            drained = self.tracker.drain()
+            parts = [f"{key.split('/', 1)[1]}={value:.3f}" for key, value in drained.items() if key.startswith("reward/")]
+            if parts:                               # TRL's own line has the total only
+                log.info("step %d reward parts: %s", step, " ".join(parts))
+            for key, value in drained.items():
                 self.history.record(step, key, value)
+                if self.scalars is not None:
+                    self.scalars.add_scalar(key, value, step)
+            if self.scalars is not None:
+                self.scalars.flush()
 
     def on_save(self, step: int, checkpoint_dir: str | Path, final: bool = False) -> None:
         name = state_name(self.prefix, step, final)
@@ -342,8 +352,22 @@ class RLCheckpointRecorder:
 
     def close(self) -> None:
         self.history.close()
+        if self.scalars is not None:
+            self.scalars.close()
         if self.hub is not None:
             self.hub.close()
+
+
+def component_writer(out_dir: str | Path):
+    """Event files for the reward parts, the behaviour and the calibration, next to TRL's own, so TensorBoard and the
+    dashboard show them. None without tensorboard: the numbers are in metrics.jsonl either way."""
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+
+        return SummaryWriter(str(Path(out_dir) / "runs" / f"components_{time.strftime('%b%d_%H-%M-%S')}"))
+    except ImportError:
+        log.warning("tensorboard is not installed: the reward parts are only in metrics.jsonl and the reports")
+        return None
 
 
 def make_trainer_callback(recorder: RLCheckpointRecorder):
@@ -637,7 +661,7 @@ def cmd_train(args: argparse.Namespace) -> None:
     tracker = RewardTracker()
     recorder = RLCheckpointRecorder(
         args.out_dir, prefix=prefix, tracker=tracker, hub=hub, run_config=run_config, reports=args.reports,
-        lineage=lambda: wrapper.lineage,
+        lineage=lambda: wrapper.lineage, scalars=component_writer(args.out_dir),
         save_adapter=lambda path, step: wrapper.save_checkpoint(
             path, step=step, extra={"kind": "rl"}, model_state=wrapper.trainable_state_dict()))
 
@@ -733,8 +757,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _model_args(t)
     t.add_argument("--num-generations", type=int, default=8, help="completions sampled per prompt (the GRPO group)")
     t.add_argument("--max-completion-tokens", type=int, default=1536)
-    t.add_argument("--lr", type=float, default=1e-5,
-                   help="LoRA wants about 10x the full fine-tuning rate (1e-5 in the TRL LoRA-without-regret RL example); sweep 1e-5 / 2e-5 / 5e-5")
+    t.add_argument("--lr", type=float, default=8e-5,
+                   help="at 1e-5 the new LoRA moved under 1%% as far as SFT's did and the reward stayed put; watch the KL "
+                        "and valid JSON, and go back down if they run away")
     t.add_argument("--beta", type=float, default=0.02,
                    help="KL weight to the SFT model (the merged SFT adapter is the reference); 0 drops the reference model "
                         "and its memory, then watch the drift metrics instead")
