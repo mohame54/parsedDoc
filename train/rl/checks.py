@@ -291,21 +291,22 @@ def check_processor(model_id: str, ocr_mode: str = "base") -> Check:
     batch adapter. If the two disagree, RL would train on inputs the SFT model never saw. Compares, for one page-sized
     image: the global view, the tiles, and the number of image tokens."""
     try:
-        from transformers import AutoConfig, AutoProcessor
+        from transformers import AutoConfig
 
-        from ..processors import batch_adapter_for, create_transform
+        from ..processors import batch_adapter_for, chat_processor, create_transform
         from ..processors.deepseekOcr import IMAGE_TOKEN_ID
-        processor = AutoProcessor.from_pretrained(model_id)
+        processor = chat_processor(model_id, ocr_mode)
         image_token_id = AutoConfig.from_pretrained(model_id).image_token_id
         transform = create_transform(model_id, mode=ocr_mode, fixed_length=False)
     except Exception as error:                                       # noqa: BLE001 - offline, no cache, wrong id
         return Check("processor parity", "skip", f"could not load {model_id}: {type(error).__name__}: {error}")
     image = Image.new("RGB", (1100, 1500), (255, 255, 255))
-    batch = transform.make_collator()([transform([image], "Extract.", "x")])
+    prompt = "Extract the data.\n\nSchema: {\"a\": null}\n"            # line breaks and a trailing one, as RL has
+    batch = transform.make_collator()([transform([image], prompt, "x")])
     ours = batch_adapter_for(model_id)(batch)
     ours_tokens = int((batch["input_ids"] == IMAGE_TOKEN_ID).sum())
     text = processor.apply_chat_template([{"role": "user", "content": [{"type": "image"},
-                                                                       {"type": "text", "text": "Extract."}]}],
+                                                                       {"type": "text", "text": prompt}]}],
                                          add_generation_prompt=True, tokenize=False)
     theirs = processor(images=[image], text=[text], return_tensors="pt")
     their_tokens = int((theirs["input_ids"] == image_token_id).sum())
@@ -319,6 +320,8 @@ def check_processor(model_id: str, ocr_mode: str = "base") -> Check:
                         f"{None if local_theirs is None else tuple(local_theirs.shape)}")
     if ours_tokens != their_tokens:
         problems.append(f"image tokens {ours_tokens} vs {their_tokens}")
+    if theirs["input_ids"][0].tolist() != batch["input_ids"][0].tolist()[:-2]:   # less the one-token answer and eos
+        problems.append("the prompt tokens differ from SFT's (chat template)")
     if problems:
         return Check("processor parity", "fail", f"mode {ocr_mode!r}: " + "; ".join(problems) +
                      ". RL would see different image inputs than SFT did; set the SFT mode or processor options to match")
@@ -334,7 +337,8 @@ def check_model(model_id: str, load_wrapper: Callable[[], Any], row: dict[str, A
     try:
         import torch
         from peft import PeftModel
-        from transformers import AutoProcessor
+
+        from ..processors import chat_processor
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         wrapper = load_wrapper()
@@ -355,7 +359,7 @@ def check_model(model_id: str, load_wrapper: Callable[[], Any], row: dict[str, A
                      "TRL receives a PeftModel and trains its adapters" if isinstance(wrapper.model, PeftModel)
                      else "the model handed to TRL is not a PeftModel"))
     try:
-        processor = AutoProcessor.from_pretrained(model_id)
+        processor = chat_processor(model_id)
         text = processor.apply_chat_template([{"role": "user", "content": [{"type": "image"},
                                                                            {"type": "text", "text": row["prompt"]}]}],
                                              add_generation_prompt=True, tokenize=False)

@@ -33,6 +33,19 @@ BOS_ID, EOS_ID = 0, 1
 PATCH_SIZE, DOWNSAMPLE = 16, 4
 MEAN = STD = 0.5
 
+# The Hugging Face processor of DeepSeek-OCR-2 ships without a chat template, and TRL needs one. This one writes the
+# text exactly as the transform below tokenises it: the image, a newline, the stripped prompt, and the answer right
+# after it (the processor adds bos itself).
+CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{% if message['content'] is string %}{{ message['content'] }}"
+    "{% else %}{% for part in message['content'] %}"
+    "{% if part['type'] == 'image' %}<image>\n{% else %}{{ part['text'] | trim }}{% endif %}"
+    "{% endfor %}{% endif %}"
+    "{% if message['role'] == 'assistant' %}{{ eos_token }}{% endif %}"
+    "{% endfor %}"
+)
+
 
 @dataclass(frozen=True)
 class DeepSeekSpec:

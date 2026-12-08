@@ -98,7 +98,7 @@ def test_trl_not_installed_is_a_skip_not_a_failure(monkeypatch):
 
 # ---- processor parity, with a fake Hugging Face processor so no download is needed ----------------------
 
-def _patch_processor(monkeypatch, extra_image_tokens=0, view_shape=None, tiles=True):
+def _patch_processor(monkeypatch, extra_image_tokens=0, view_shape=None, tiles=True, extra_text_tokens=()):
     import transformers
 
     from tests.test_deepseek_ocr import StubTokenizer
@@ -110,19 +110,22 @@ def _patch_processor(monkeypatch, extra_image_tokens=0, view_shape=None, tiles=T
     image = __import__("PIL.Image", fromlist=["Image"]).new("RGB", (1100, 1500), "white")
     batch = transform.make_collator()([transform([image], "Extract.", "x")])
     ours = batch_adapter_for("deepseek-community/DeepSeek-OCR-2")(batch)
-    n = int((batch["input_ids"] == IMAGE_TOKEN_ID).sum()) + extra_image_tokens
+    seen = {}
 
     class FakeProcessor:
-        def apply_chat_template(self, *a, **k):
+        def apply_chat_template(self, messages, **k):
+            seen["prompt"] = messages[0]["content"][1]["text"]
             return "text"
 
         def __call__(self, **k):
-            out = {"input_ids": torch.tensor([[IMAGE_TOKEN_ID] * n + [5, 6]]),
+            ids = transform.make_collator()([transform([image], seen["prompt"], "x")])["input_ids"][0].tolist()[:-2]
+            ids = ids[:1] + [IMAGE_TOKEN_ID] * extra_image_tokens + ids[1:] + list(extra_text_tokens)
+            out = {"input_ids": torch.tensor([ids]),
                    "pixel_values": torch.zeros(view_shape or tuple(ours["pixel_values"].shape))}
             if ours.get("pixel_values_local") is not None and tiles:
                 out["pixel_values_local"] = torch.zeros(tuple(ours["pixel_values_local"].shape))
             return out
-    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda *a, **k: FakeProcessor()))
+    monkeypatch.setattr(processors, "chat_processor", lambda *a, **k: FakeProcessor())
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained",
                         staticmethod(lambda *a, **k: types.SimpleNamespace(image_token_id=IMAGE_TOKEN_ID)))
     monkeypatch.setattr(processors, "create_transform", lambda *a, **k: transform)
@@ -139,6 +142,24 @@ def test_processor_parity_fails_on_a_different_token_count_or_view_shape(monkeyp
     assert result.status == "fail" and "image tokens" in result.detail
     _patch_processor(monkeypatch, view_shape=(1, 3, 10, 10))
     assert "global view" in rl_checks.check_processor("deepseek-community/DeepSeek-OCR-2").detail
+
+
+def test_processor_parity_fails_when_the_prompt_is_tokenised_differently(monkeypatch):
+    _patch_processor(monkeypatch, extra_text_tokens=(7,))
+    result = rl_checks.check_processor("deepseek-community/DeepSeek-OCR-2")
+    assert result.status == "fail" and "chat template" in result.detail
+
+
+def test_the_chat_template_writes_the_prompt_as_sft_tokenised_it():
+    from jinja2 import Template
+
+    from train.processors import CHAT_TEMPLATE
+
+    prompt = "  Extract.\n\nSchema: {}\n"
+    user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}
+    assert Template(CHAT_TEMPLATE).render(messages=[user], eos_token="</s>") == "<image>\n" + prompt.strip()
+    reply = {"role": "assistant", "content": "{}"}
+    assert Template(CHAT_TEMPLATE).render(messages=[user, reply], eos_token="</s>").endswith("{}</s>")
 
 
 def test_processor_parity_skips_when_the_files_cannot_be_loaded(monkeypatch):

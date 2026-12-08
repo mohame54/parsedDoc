@@ -599,9 +599,9 @@ def cmd_train(args: argparse.Namespace) -> None:
         if rl_checks.failed(checks):
             raise SystemExit("preflight failed (fix the lines marked FAIL, or pass --skip-checks)")
     from datasets import Dataset, Image as HFImage
-    from transformers import AutoProcessor
     from trl import GRPOConfig, GRPOTrainer                         # TRL: imported here so the rest runs without it
 
+    from ..processors import chat_processor
     from ..training.hub import HubPusher
 
     data_dir = Path(args.data)
@@ -609,7 +609,7 @@ def cmd_train(args: argparse.Namespace) -> None:
     dataset = dataset.cast_column("image", HFImage())
 
     wrapper = load_wrapper(args, _dtype(args))
-    processor = AutoProcessor.from_pretrained(args.model_id)
+    processor = chat_processor(args.model_id, args.ocr_mode)
 
     prefix = "rl" if args.state_prefix is None else args.state_prefix
     run_config = {k: v for k, v in vars(args).items() if k != "hub_token"}

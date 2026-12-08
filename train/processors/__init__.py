@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from .base import BaseCollator, BaseTransform, NoFittingExample, PAD_TOKEN, SequenceTooLong, to_device
-from .deepseekOcr import (DeepSeekOCRCollator, DeepSeekOCRTransform, DeepSeekOCRV1Transform,
+from .deepseekOcr import (CHAT_TEMPLATE, DeepSeekOCRCollator, DeepSeekOCRTransform, DeepSeekOCRV1Transform,
                             DeepSeekOCRV2Transform, DeepSeekSpec, V1_SPEC, V2_SPEC, deepseek_v2_batch_adapter)
 from .images import MERGE_MODES, as_rgb_page, letterbox, merge_page_images, merged_size
 from .instruct import InstructCollator, InstructTransform
@@ -47,6 +47,34 @@ def batch_adapter_for(model_id: str | None):
     return None
 
 
+def chat_processor(model_id: str, ocr_mode: str = "base"):
+    """The Hugging Face processor of the model, set to build the inputs SFT built. For DeepSeek-OCR-2 that means the
+    chat template (it ships without one) and the resolution mode (it cuts pages into tiles unless told not to)."""
+    from transformers import AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(model_id)
+    if model_family(model_id) != "deepseek-v2":
+        return processor
+    if not processor.chat_template:
+        processor.chat_template = CHAT_TEMPLATE
+        processor.tokenizer.chat_template = CHAT_TEMPLATE      # TRL looks at the tokenizer's too
+    base_size, image_size, crop = V2_SPEC.modes[ocr_mode]
+    # tile_size also sets the page view's size when nothing is cropped, so it follows the mode too
+    mode = {"crop_to_patches": crop, "size": {"height": base_size, "width": base_size}, "tile_size": image_size}
+    # The class's own call defaults beat anything set on the image processor, and TRL passes no image options, so the
+    # mode has to go into every call. The class keeps its name: a saved processor must load as the original one.
+    original = type(processor)
+
+    def call(self, *args: Any, **kwargs: Any):
+        out = original.__call__(self, *args, **{**mode, **kwargs})
+        if not crop:
+            out.pop("num_local_patches", None)     # all zeros without tiles, and TRL's forward pass rejects the name
+        return out
+
+    processor.__class__ = type(original.__name__, (original,), {"__call__": call})
+    return processor
+
+
 def create_transform(model_id: str | None, **kwargs: Any) -> BaseTransform:
     """The transform for a model id. kwargs go to the chosen class (tokenizer / processor, mode, max_length, ...)."""
     family = model_family(model_id)
@@ -64,5 +92,5 @@ __all__ = [
     "DeepSeekSpec", "V1_SPEC", "V2_SPEC", "deepseek_v2_batch_adapter", "batch_adapter_for",
     "DatasetProcessor", "PRESETS",
     "MERGE_MODES", "as_rgb_page", "letterbox", "merge_page_images", "merged_size",
-    "create_transform", "model_family",
+    "create_transform", "model_family", "chat_processor", "CHAT_TEMPLATE",
 ]
