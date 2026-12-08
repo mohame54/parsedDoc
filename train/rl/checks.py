@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +30,8 @@ GRPO_CONFIG_USED = ("learning_rate", "beta", "loss_type", "per_device_train_batc
                     "max_steps", "bf16", "remove_unused_columns", "report_to", "save_steps", "logging_steps", "seed")
 GRPO_TRAINER_ARGS = ("model", "reward_funcs", "args", "train_dataset", "processing_class")
 GRPO_TRAINER_OPTIONAL = ("callbacks",)       # the reports and hub uploads hang on it; training itself does not
+IMAGE_SAMPLE = 200              # images decoded in full by `check_data`; the others only have to exist, not empty
+IMAGE_THREADS = 32
 CHARS_PER_TOKEN = 3.0           # rough, for JSON answers; only used to flag answers that cannot fit the budget
 
 
@@ -100,29 +103,47 @@ def _score(row: dict[str, Any], answer: str) -> dict[str, Any]:
 
 # ---- data ------------------------------------------------------------------------------------------------
 
+def _decode_sample(n: int) -> set[int]:
+    """The rows whose image is decoded in full: evenly spaced, first and last included. Decoding every image
+    takes far longer than all other checks together."""
+    if n <= IMAGE_SAMPLE:
+        return set(range(n))
+    return {round(i * (n - 1) / (IMAGE_SAMPLE - 1)) for i in range(IMAGE_SAMPLE)}
+
+
+def _row_problem(row: dict[str, Any], data_dir: Path, decode: bool) -> str | None:
+    missing = [c for c in REQUIRED_COLUMNS if c not in row]
+    if missing:
+        return f"{row.get('id')}: missing {missing}"
+    try:
+        path = data_dir / row["image"]
+        if decode:
+            with Image.open(path) as image:
+                image.load()
+        elif not path.stat().st_size:
+            return f"{row.get('id')}: empty image {row['image']}"
+        for column in ("spec", "states", "tags", "prompt_schema", "base_schema", "reference", "damaged"):
+            if row[column]:
+                json.loads(row[column])
+    except Exception as error:                                       # noqa: BLE001 - report, do not stop
+        return f"{row.get('id')}: {type(error).__name__}: {error}"
+    return None
+
+
 def check_data(rows: list[dict[str, Any]], data_dir: Path, max_completion_tokens: int) -> list[Check]:
     out: list[Check] = []
     if not rows:
         return [Check("data rows", "fail", "no rows; run `python -m train.rl build` first")]
-    broken = []
-    for row in rows:
-        missing = [c for c in REQUIRED_COLUMNS if c not in row]
-        if missing:
-            broken.append(f"{row.get('id')}: missing {missing}")
-            continue
-        try:
-            with Image.open(data_dir / row["image"]) as image:
-                image.load()
-            for column in ("spec", "states", "tags", "prompt_schema", "base_schema", "reference", "damaged"):
-                if row[column]:
-                    json.loads(row[column])
-        except Exception as error:                                   # noqa: BLE001 - report, do not stop
-            broken.append(f"{row.get('id')}: {type(error).__name__}: {error}")
+    decode = _decode_sample(len(rows))
+    with ThreadPoolExecutor(max_workers=IMAGE_THREADS) as pool:          # the images may sit on a network volume
+        broken = [problem for problem in pool.map(
+            lambda n: _row_problem(rows[n], data_dir, n in decode), range(len(rows))) if problem]
     if broken:
         extra = " (rebuild the data: older builds lack `base_schema` or `damaged`)" \
             if any("base_schema" in b or "damaged" in b for b in broken) else ""
         return [Check("data rows", "fail", f"{len(broken)} of {len(rows)} rows unusable, e.g. {broken[0]}{extra}")]
-    out.append(Check("data rows", "pass", f"{len(rows)} rows, every image opens and every JSON column parses"))
+    out.append(Check("data rows", "pass", f"{len(rows)} rows, every image is there ({len(decode)} decoded in full) "
+                                          "and every JSON column parses"))
 
     # reward sanity: the best answer must beat inventing values on unreadable fields, and beat abstaining on all
     bad_order, bad_schema, longest = [], [], 0

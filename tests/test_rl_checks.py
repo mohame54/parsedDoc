@@ -175,3 +175,16 @@ def test_the_build_audit_reads_the_ocr_guard_counters(tmp_path):
     assert audit({"examples": 10, "masked": 0}).status == "warn"
     (tmp_path / "build_stats.json").unlink()
     assert rl_checks._build_audit(tmp_path)[0].status == "warn"                                 # older build
+
+
+def test_images_outside_the_decoded_sample_must_still_exist_and_not_be_empty(rows, monkeypatch):
+    data, path = rows
+    monkeypatch.setattr(rl_checks, "IMAGE_SAMPLE", 2)                    # only the first and the last are decoded
+    assert rl_checks._decode_sample(len(data)) == {0, len(data) - 1}
+    assert "(2 decoded in full)" in rl_checks.check_data(data, path, 1536)[0].detail
+    (path / data[5]["image"]).write_bytes(b"")
+    assert "empty image" in rl_checks.check_data(data, path, 1536)[0].detail
+    (path / data[5]["image"]).unlink()
+    assert rl_checks.check_data(data, path, 1536)[0].status == "fail"
+    (path / data[0]["image"]).write_bytes(b"not a png")
+    assert "2 of" in rl_checks.check_data(data, path, 1536)[0].detail

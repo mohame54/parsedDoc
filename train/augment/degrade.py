@@ -255,6 +255,17 @@ def upright_turn(info: dict[str, Any]) -> float:
     return round((360 - info.get("angle", 0.0)) % 360, 3)
 
 
+def upright_sheet(out: Image.Image, info: dict, size: tuple[int, int]) -> Image.Image:
+    """The degraded page turned back, cut to the sheet: without this OCR reads a page lost in a large canvas of desk
+    and turned corners, and scores the canvas rather than the damage. The sheet stays near the centre."""
+    upright = upright_turn(info)
+    if upright:
+        out = out.rotate(-upright, expand=True, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+    width, height = min(out.width, round(size[0] * 1.04)), min(out.height, round(size[1] * 1.04))
+    left, top = (out.width - width) // 2, (out.height - height) // 2
+    return out.crop((left, top, left + width, top + height))
+
+
 def rotated_size(width: int, height: int, angle: float) -> tuple[int, int]:
     """Size PIL gives `Image.rotate(..., expand=True)` for a turn of `angle` degrees, without rotating. Mirrors
     PIL's arithmetic: matrix entries rounded to 15 decimals, corners taken about the centre, then ceil(max) -

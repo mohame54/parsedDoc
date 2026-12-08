@@ -1,7 +1,9 @@
 """The CPU-testable parts of train/rl/cli.py: the data rows, the reward adapter and the config filter. The TRL trainer
 itself is not exercised here."""
+import collections
 import dataclasses
 import json
+import random
 
 import pytest
 
@@ -511,3 +513,77 @@ def test_the_vision_lora_regex_matches_the_vision_encoder_and_projector_but_not_
     assert not any("sam_encoder" in n for n in hit) and "lm_head" not in hit
     assert {n.split(".")[-1] for n in hit if "vision_encoder" in n} == {"q_proj", "k_proj", "v_proj", "o_proj",
                                                                         "gate_proj", "up_proj", "down_proj"}
+
+
+class _Documents:
+    """Four documents, two draws each, ordered as the real dataset orders them."""
+    records = [{"id": f"doc:{i}"} for i in range(4)]
+
+    def __len__(self):
+        return 8
+
+    def __getitem__(self, index):
+        return rich_item(index % 4)
+
+
+def test_a_sharded_build_gives_the_same_data_as_a_whole_one(monkeypatch, tmp_path):
+    from train.rl import cli as rl
+    monkeypatch.setattr(rl, "rapidocr_lines", lambda image: RICH_LINES)
+    monkeypatch.setattr(rl, "rapidocr_text", _reads)
+    options = {"level": "strong", "p_degrade": 0.8, "seed": 3, "p_clean": 0.1}
+    whole_stats = collections.Counter()
+    whole = rl.build_dataset_rows(_Documents(), tmp_path / "whole", options, stats=whole_stats)
+    out = tmp_path / "parts"
+    for shard in range(3):
+        stats = collections.Counter()
+        rows = rl.build_dataset_rows(_Documents(), out, options, stats=stats, shard=(shard, 3))
+        rows_path, stats_path = rl.part_paths(out, shard)
+        rl.write_rows(rows, out, rows_path)
+        stats_path.write_text(json.dumps(stats))
+    merged, stats = rl.merge_parts(out, 3)
+    assert merged == whole == rl.load_rows(out) and stats == whole_stats
+    assert all((out / r["image"]).read_bytes() == (tmp_path / "whole" / r["image"]).read_bytes() for r in merged)
+    assert not list(out.glob("*.part-*"))
+
+
+def test_merging_an_unfinished_build_fails_and_writes_no_data(tmp_path):
+    from train.rl import cli as rl
+    rows_path, stats_path = rl.part_paths(tmp_path, 0)
+    rows_path.write_text("")
+    stats_path.write_text("{}")
+    with pytest.raises(FileNotFoundError, match="part-001"):
+        rl.merge_parts(tmp_path, 2)
+    assert not (tmp_path / "rl.jsonl").exists()
+
+
+def test_the_shard_option_is_validated():
+    from train.rl import cli as rl
+    assert rl.parse_args(["build", "--root", "x", "--out", "y", "--shard", "2/8"]).shard == (2, 8)
+    for bad in ("8/8", "1", "a/b"):
+        with pytest.raises(SystemExit):
+            rl.parse_args(["build", "--root", "x", "--out", "y", "--shard", bad])
+
+
+def test_the_real_level_uses_the_sft_effects_adds_no_marks_and_reads_the_page_upright(tmp_path):
+    from train.augment.degrade import MARKS
+    from train.rl.data import build_example
+    scenarios, turned = set(), 0
+    for n in range(60):
+        stats = collections.Counter()
+        example = build_example(rich_item(0), random.Random(n), lambda im: RICH_LINES, _reads, level="real",
+                                p_degrade=1.0, p_clean=1.0, stats=stats)
+        info = example["degradation"][0]
+        scenarios.add(info["scenario"])
+        turned += 60 < info["angle"] < 300
+        assert not {step[1] for step in info["effects"]} & set(MARKS) and example["page_damage"] is None
+        assert example["upright"] == pytest.approx((360 - info["angle"]) % 360, abs=1e-3)
+    assert {"phone", "scan", "fax", "messaging", "screen"} <= scenarios and turned
+
+
+def test_a_field_the_real_effects_took_away_is_partial_not_answerable():
+    from train.rl.data import build_example
+    stats = collections.Counter()
+    example = build_example(rich_item(0), random.Random(1), lambda im: RICH_LINES, lambda image: "", level="real",
+                            p_degrade=1.0, p_clean=1.0, stats=stats)
+    assert stats["effect_unread"] and "partial" in example["states"].values()
+    assert "must_abstain" not in example["states"].values() and not example["damaged"]   # blind OCR proves nothing

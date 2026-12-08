@@ -613,7 +613,8 @@ document types from train to val until it can measure figures, signatures and st
 one scenario: phone photo (angle, desk, bent paper, shadow, glare, blur, finger), scan (streaks, bleed-through, stamps),
 fax or photocopy, chat app (shrunk and re-saved) or screen photo (moiré). 30% of degraded pages are also turned by 90,
 180 or 270 degrees. Opaque things only cover blank areas, so the labels stay true. `soft` and `strong` are the older,
-simpler levels; RL data uses those. Validation during training stays clean.
+simpler levels. Validation during training stays clean. RL data built on Modal uses `real` too, without added stamps
+or pen strokes; OCR checks which fields are still readable on the page turned back upright.
 
 ```bash
 python -m train.augment.preview data/pages          # contact sheet, render time and OCR recall per scenario

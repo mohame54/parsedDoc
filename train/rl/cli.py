@@ -150,20 +150,28 @@ def _work(indices: list[int]):
     return _WORKER(indices)
 
 
+def available_cpus() -> int:
+    """The CPUs this process may run on. In a container `os.cpu_count()` can report the whole host."""
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+
 def default_workers(device: str, gpus: int) -> int:
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    return max(1, min(cpus, 2 * gpus if device == "cuda" else 8))
+    return max(1, min(available_cpus(), 2 * gpus if device == "cuda" else 8))
 
 
 def build_dataset_rows(dataset: Any, out_dir: Path, options: dict[str, Any], workers: int = 1,
                        ocr: dict[str, Any] | None = None, gpus: int = 1,
-                       stats: collections.Counter | None = None) -> list[dict[str, Any]]:
+                       stats: collections.Counter | None = None,
+                       shard: tuple[int, int] | None = None) -> list[dict[str, Any]]:
     """`build_rows` over a whole dataset, with `workers` processes. The draws of one document stay together, so
-    its page is read only once, and the rows come back in dataset order whatever the number of workers."""
+    its page is read only once, and the rows come back in dataset order whatever the number of workers.
+    `shard` (i, n) builds only every n-th document starting at the i-th; the n shards together are the whole build."""
     stats = collections.Counter() if stats is None else stats
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
     documents = max(1, len(getattr(dataset, "records", [])) or len(dataset))
     groups = [group for start in range(documents) if (group := list(range(start, len(dataset), documents)))]
+    if shard is not None:
+        groups = groups[shard[0]::shard[1]]
     ocr = ocr or {}
     rows: dict[int, dict] = {}
     workers = min(workers, len(groups))                            # no idle processes for a small set
@@ -172,14 +180,14 @@ def build_dataset_rows(dataset: Any, out_dir: Path, options: dict[str, Any], wor
         if workers > 1:
             fetch_ocr_models(ocr.get("model", "small"))
             context = multiprocessing.get_context("spawn")         # onnxruntime and CUDA do not survive a fork
-            threads = max(1, (os.cpu_count() or 1) // workers)
+            threads = ocr.get("threads") or max(1, available_cpus() // workers)
             pool = context.Pool(workers, initializer=_start_worker, initargs=(
                 dataset, out_dir, options, {**ocr, "threads": threads}, context.Value("i", 0), gpus))
             results = pool.imap_unordered(_work, groups)
         else:
             configure_ocr(**ocr)
             results = map(RowBuilder(dataset, out_dir, options), groups)
-        with Progress(total=len(dataset), desc="building RL data", unit="example") as bar:
+        with Progress(total=sum(map(len, groups)), desc="building RL data", unit="example") as bar:
             for built, counted in results:
                 stats.update(counted)
                 rows.update({n: row for n, row in built if row is not None})
@@ -191,10 +199,41 @@ def build_dataset_rows(dataset: Any, out_dir: Path, options: dict[str, Any], wor
     return [rows[n] for n in sorted(rows)]
 
 
-def write_rows(rows: list[dict[str, Any]], out_dir: Path) -> Path:
-    path = out_dir / "rl.jsonl"
+def write_rows(rows: list[dict[str, Any]], out_dir: Path, path: Path | None = None) -> Path:
+    path = path or out_dir / "rl.jsonl"
     path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
     return path
+
+
+def part_paths(out_dir: Path, shard: int) -> tuple[Path, Path]:
+    """The rows and the OCR counts one shard of a build writes."""
+    return out_dir / f"rl.part-{shard:03d}.jsonl", out_dir / f"{Path(STATS_FILE).stem}.part-{shard:03d}.json"
+
+
+def merge_parts(out_dir: Path, shards: int) -> tuple[list[dict[str, Any]], collections.Counter]:
+    """Joins the parts of a sharded build into what an unsharded one writes. `rl.jsonl` is written last, so its
+    presence still means the data is complete."""
+    parts = [part_paths(out_dir, i) for i in range(shards)]
+    missing = [path.name for pair in parts for path in pair if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"unfinished build, missing in {out_dir}: {', '.join(missing)}")
+    rows: list[dict[str, Any]] = []
+    stats: collections.Counter = collections.Counter()
+    for rows_path, stats_path in parts:
+        with rows_path.open(encoding="utf-8") as handle:
+            rows.extend(json.loads(line) for line in handle if line.strip())
+        stats.update(json.loads(stats_path.read_text(encoding="utf-8")))
+    rows.sort(key=lambda row: row["image"])                    # the name starts with the example's number
+    _write_stats(stats, out_dir / STATS_FILE)
+    write_rows(rows, out_dir)
+    for pair in parts:
+        for path in pair:
+            path.unlink()
+    return rows, stats
+
+
+def _write_stats(stats: collections.Counter, path: Path) -> None:
+    path.write_text(json.dumps(dict(stats), indent=2, sort_keys=True), encoding="utf-8")
 
 
 def load_rows(data_dir: Path) -> list[dict[str, Any]]:
@@ -461,12 +500,24 @@ def cmd_build(args: argparse.Namespace) -> None:
         gpus = max(1, torch.cuda.device_count())
     workers = args.workers or default_workers(args.ocr_device, gpus)
     log.info("building with %d process(es), OCR model %s on %s", workers, args.ocr_model, args.ocr_device)
+    ocr: dict[str, Any] = {"model": args.ocr_model, "device": args.ocr_device}
+    if args.ocr_threads:
+        ocr["threads"] = args.ocr_threads
     rows = build_dataset_rows(dataset, out_dir, {"level": args.level, "p_degrade": args.p_degrade, "seed": args.seed,
                                                  "p_clean": args.p_clean},
-                              workers=workers, ocr={"model": args.ocr_model, "device": args.ocr_device}, gpus=gpus,
-                              stats=stats)
-    path = write_rows(rows, out_dir)
-    (out_dir / STATS_FILE).write_text(json.dumps(dict(stats), indent=2, sort_keys=True), encoding="utf-8")
+                              workers=workers, ocr=ocr, gpus=gpus, stats=stats, shard=args.shard)
+    rows_path, stats_path = part_paths(out_dir, args.shard[0]) if args.shard else (None, out_dir / STATS_FILE)
+    path = write_rows(rows, out_dir, rows_path)
+    _write_stats(stats, stats_path)
+    _log_built(rows, path, stats)
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    rows, stats = merge_parts(Path(args.out), args.shards)
+    _log_built(rows, Path(args.out) / "rl.jsonl", stats)
+
+
+def _log_built(rows: list[dict[str, Any]], path: Path, stats: collections.Counter) -> None:
     states = [s for r in rows for s in json.loads(r["states"]).values()]
     log.info("wrote %d examples to %s (fields: %d answerable, %d partial, %d must_abstain)", len(rows), path,
              states.count("answerable"), states.count("partial"), states.count("must_abstain"))
@@ -524,10 +575,14 @@ def cmd_check(args: argparse.Namespace) -> None:
 
     data_dir = Path(args.data)
     rows = load_rows(data_dir) if (data_dir / "rl.jsonl").exists() else []
-    checks = rl_checks.preflight(rows, data_dir, args.max_completion_tokens, args.batch_size, args.grad_accum,
-                                 args.num_generations, reward_function,
-                                 model_id=args.model_id if args.processor else None, ocr_mode=args.ocr_mode)
-    if args.with_model and rows:
+    checks = []
+    if args.only != "model":
+        checks = rl_checks.preflight(rows, data_dir, args.max_completion_tokens, args.batch_size, args.grad_accum,
+                                     args.num_generations, reward_function,
+                                     model_id=args.model_id if args.processor else None, ocr_mode=args.ocr_mode)
+    elif not rows:
+        checks = [rl_checks.Check("data rows", "fail", f"no rows in {data_dir}: nothing to generate from")]
+    if (args.only == "model" or (args.with_model and args.only is None)) and rows:
         checks.extend(rl_checks.check_model(args.model_id, lambda: load_wrapper(args, _dtype(args)), rows[0], data_dir))
     print(rl_checks.report(checks))
     raise SystemExit(1 if rl_checks.failed(checks) else 0)
@@ -615,6 +670,13 @@ def _model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--hub-token", default=None, help="Hugging Face token (default: HF_TOKEN or the cached login)")
 
 
+def _shard(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not match or not int(match[1]) < int(match[2]):
+        raise argparse.ArgumentTypeError(f"expected I/N with 0 <= I < N, not {text!r}")
+    return int(match[1]), int(match[2])
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -629,7 +691,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--split", default="train")
     b.add_argument("--exclude-languages", nargs="*", default=None,
                    help="language codes left out, as in the SFT config (e.g. de)")
-    b.add_argument("--level", choices=["soft", "strong"], default="strong", help="degradation level (train/augment/degrade.py)")
+    b.add_argument("--level", choices=["soft", "strong", "real"], default="strong",
+                   help="degradation level (train/augment/degrade.py); real: phone, scan, fax, messaging and screen effects")
     b.add_argument("--p-degrade", type=float, default=0.8, help="share of examples that get rotation / noise / blur")
     b.add_argument("--p-clean", type=float, default=0.1,
                    help="share of examples with no field masked (the page may still be turned and degraded)")
@@ -641,6 +704,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--ocr-model", choices=OCR_MODELS, default="small",
                    help="PP-OCRv6 size: tiny is faster, medium reads better; keep one choice for sets you compare")
     b.add_argument("--ocr-device", choices=["cpu", "cuda"], default="cpu", help="cuda needs onnxruntime-gpu")
+    b.add_argument("--ocr-threads", type=int, default=None,
+                   help="CPU threads of each process's OCR engine (default: the available CPUs shared between them)")
+    b.add_argument("--shard", type=_shard, default=None, metavar="I/N",
+                   help="build part I of N (from 0) so several machines can share the work; join them with `merge`")
+    m = sub.add_parser("merge", help="join the parts of a sharded build")
+    m.add_argument("--out", required=True, help="the folder every shard wrote to")
+    m.add_argument("--shards", type=int, required=True)
     t = sub.add_parser("train", help="GRPO with TRL (written against the docs; not run)")
     t.add_argument("--data", required=True, help="the folder `build` wrote")
     t.add_argument("--out-dir", default="checkpoints/rl")
@@ -687,6 +757,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     c.add_argument("--ocr-mode", default="base", help="the DeepSeek-OCR resolution mode the SFT run used")
     c.add_argument("--processor", action="store_true", help="compare the HF processor with the SFT transform (downloads)")
     c.add_argument("--with-model", action="store_true", help="load the model and generate once (needs weights)")
+    c.add_argument("--only", choices=["data", "model"], default=None,
+                   help="data: everything but the model (no GPU needed). model: only the load and generation check")
     c.add_argument("--max-completion-tokens", type=int, default=1536)
     c.add_argument("--num-generations", type=int, default=8)
     c.add_argument("--batch-size", type=int, default=8)

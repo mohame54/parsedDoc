@@ -22,7 +22,7 @@ from PIL import Image
 
 from corpus.images import load_page
 
-from .degrade import LEVELS, degrade
+from .degrade import LEVELS, degrade, upright_sheet
 from ..evaluation.show import image_data_url
 
 SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
@@ -36,16 +36,6 @@ def recall(clean: str, degraded: str) -> float | None:
         return None
     got = collections.Counter(w for w in degraded.lower().split() if len(w) > 1)
     return sum((want & got).values()) / sum(want.values())
-
-
-def upright_sheet(out: Image.Image, info: dict, size: tuple[int, int]) -> Image.Image:
-    """The degraded page turned back, cut to the sheet: without this OCR reads a page lost in a large canvas of desk
-    and turned corners, and scores the canvas rather than the damage. The sheet stays near the centre."""
-    if info["upright"]:
-        out = out.rotate(-info["upright"], expand=True, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
-    width, height = min(out.width, round(size[0] * 1.04)), min(out.height, round(size[1] * 1.04))
-    left, top = (out.width - width) // 2, (out.height - height) // 2
-    return out.crop((left, top, left + width, top + height))
 
 
 def preview(paths: list[Path], ocr_text: Callable[[Image.Image], str] | None, seed: int = 0) -> tuple[list[dict], str]:

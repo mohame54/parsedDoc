@@ -1,6 +1,10 @@
 """Builds RL examples from a labelled document: the page is partly made unreadable on purpose, then rotated and
 degraded, and every reference field gets a state the reward uses (see train/rl/reward.py).
 
+With level "real" the page is degraded as phone photos, scans, faxes, forwarded images and screen photos are; no
+stamps or pen strokes are added (they would write over values), and OCR reads the sheet turned back and cut out of its
+background. Fields the effects themselves take away become `partial`.
+
 Order matters: masks are drawn on the ORIGINAL page (so their boxes need no mapping), then the page is turned and
 degraded (train/augment/degrade.py), then the result is OCR'd again. A field whose value is still readable anywhere on the
 final page is `answerable`, not unreadable: the model must not be punished for reading a value that is there.
@@ -29,7 +33,8 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from ..augment.degrade import SEVERITIES, damage, plan_example, render, upright_turn
+from ..augment.degrade import (MARKS, SEVERITIES, damage, plan_example, render, upright_sheet, upright_turn,
+                               without_effects)
 from ..evaluation.scoring import flatten, fold, is_null, parse_number, schema_from_prompt, squash
 from ..examples.answer_format import build_prompt, sample_spec, wrap_answer, wrap_schema
 
@@ -328,14 +333,19 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
     # 2. damage the whole page now and then, then turn and degrade it
     p_page = PAGE_DAMAGE_P if p_page is None else p_page
     page_severity = None
-    if lines and level != "off" and p_degrade > 0 and rng.random() < p_page:
+    real = level.startswith("real")                 # its scenarios bring their own resizing and re-saving
+    if not real and lines and level != "off" and p_degrade > 0 and rng.random() < p_page:
         page_severity = rng.choice(PAGE_SEVERITIES)
         text_px = statistics.median(min(l["box_px"][2] - l["box_px"][0], l["box_px"][3] - l["box_px"][1])
                                     for l in lines)
         page = damage(page, rng, page_severity, text_px)
         stats[f"page_{page_severity}"] += 1
     plan = plan_example(rng, level, 1, p=p_degrade)
+    sheet_size = page.size
     if plan is not None:
+        if real:
+            plan = without_effects(plan, MARKS)
+            stats[f"scenario_{plan[0]['scenario']}"] += 1
         if page_severity is not None:                           # damaged already: only turn it and change the contrast
             plan = [{**plan[0], "noise": 0.0, "blur": 0.0, "jpeg": 100}]
         page = render(page, plan[0])
@@ -345,8 +355,12 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
     # 3. state of every field: masked ones by mask kind, corrected by what OCR can still read, and "unreadable" only
     #    when OCR proves it can read this page (the unmasked fields are the controls)
     unchanged = plan is None and page_severity is None
-    final_text = ocr_text(pages[0]) if page_severity is not None or (masks and not unchanged) else masked_text
-    controls = [p for p in boxes if p not in masks] if masks else []
+    effects = real and plan is not None
+    if effects:
+        final_text = ocr_text(upright_sheet(pages[0], plan[0], sheet_size))
+    else:
+        final_text = ocr_text(pages[0]) if page_severity is not None or (masks and not unchanged) else masked_text
+    controls = [p for p in boxes if p not in masks] if masks or effects else []
     recall = sum(still_readable(needles[p], [final_text]) for p in controls) / len(controls) if controls else None
     blind = recall is None or len(controls) < MIN_CONTROLS or recall < MIN_RECALL
     if masks and blind:
@@ -381,6 +395,13 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
             if path not in states and not still_readable(needles[path], [final_text]):
                 states[path], tags[path] = "partial", "blurry"
                 stats["page_unread"] += 1
+    if effects:                                                 # fields the effects took away: hard, not proven unreadable
+        for path in boxes:
+            if path not in states and not still_readable(needles[path], [final_text]):
+                states[path], tags[path] = "partial", "blurry"
+                stats["effect_unread"] += 1
+                if not blind:                                   # blind: OCR failing says little about the field
+                    damaged.add(path)
     if page_severity is not None:
         damaged |= {path for path, value in leaves.items() if not is_null(value) and path not in masks}
     for path in leaves:
