@@ -779,7 +779,7 @@ def main(argv: list[str] | None = None) -> None:
     setup_logging()
     args = parse_args(argv)
     {"build": cmd_build, "train": cmd_train, "check": cmd_check, "preview": cmd_preview,
-     "eval": cmd_eval}[args.command](args)
+     "eval": cmd_eval, "merge": cmd_merge}[args.command](args)
 
 
 if __name__ == "__main__":

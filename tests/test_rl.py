@@ -587,3 +587,14 @@ def test_a_field_the_real_effects_took_away_is_partial_not_answerable():
                             p_degrade=1.0, p_clean=1.0, stats=stats)
     assert stats["effect_unread"] and "partial" in example["states"].values()
     assert "must_abstain" not in example["states"].values() and not example["damaged"]   # blind OCR proves nothing
+
+
+@pytest.mark.parametrize("argv", [["build", "--root", "e", "--out", "o"], ["merge", "--out", "o", "--shards", "2"],
+                                  ["check", "--data", "d"]])
+def test_main_runs_the_command_it_parsed(monkeypatch, argv):
+    from train.rl import cli as rl
+    ran = []
+    monkeypatch.setattr(rl, "setup_logging", lambda: None)
+    monkeypatch.setattr(rl, f"cmd_{argv[0]}", lambda args: ran.append(args.command))
+    rl.main(argv)
+    assert ran == [argv[0]]
