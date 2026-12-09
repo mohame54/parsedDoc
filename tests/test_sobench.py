@@ -1,6 +1,7 @@
 """SO-Bench as extract_to_schema data: ingest (validation, split by image, domain balance), the intent-as-prompt example,
 the extended format on its schemas, the cleaner, and the dataset's `repeat`."""
 import json
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -224,3 +225,42 @@ def test_inlining_that_would_break_the_answer_or_blow_up_the_size_is_not_used():
     wide = {"type": "object", "properties": {f"p{i}": {"$ref": "#/$defs/big"} for i in range(30)},
             "$defs": {"big": {"type": "object", "properties": {f"k{i}": {"type": "string"} for i in range(30)}}}}
     assert sobench.with_refs_inlined(wide, {}) == wide          # 30 copies of a large definition: too much longer
+
+
+# ---- the download ---------------------------------------------------------------------------------------------
+
+def test_every_source_gets_an_absolute_folder_and_one_failing_source_does_not_stop_the_others(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "download.py").write_text(
+        "import os\ncalls = []\n"
+        "def process_a(out):\n    assert os.path.isabs(out)\n    open(os.path.join(out, 'a.txt'), 'w').write('x')\n"
+        "def process_b(out):\n    raise RuntimeError('S3 is down')\n"
+        "def process_c(out):\n    assert os.path.isabs(out)\n    open(os.path.join(out, 'c.txt'), 'w').write('x')\n")
+    monkeypatch.chdir(tmp_path)                                              # a relative raw dir must still become absolute
+    result = sobench.download(repo, Path("raw"), [("a", "process_a"), ("b", "process_b"), ("c", "process_c")])
+    assert result["a"] == "ok" and result["c"] == "ok" and "S3 is down" in result["b"]
+    assert (tmp_path / "raw" / "data" / "a.txt").is_file() and (tmp_path / "raw" / "data" / "c.txt").is_file()
+
+
+def test_too_many_missing_images_stop_the_build_before_anything_is_written(tmp_path):
+    labels, raw = _many(tmp_path, 8)
+    for image in list(raw.rglob("*.jpg"))[:6]:                               # most downloads failed
+        image.unlink()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "train.jsonl").write_text(json.dumps({"id": "own:1", "images": []}) + "\n")
+    with pytest.raises(RuntimeError, match="no readable image"):
+        sobench.build(labels, raw, out)
+    assert (out / "train.jsonl").read_text() == json.dumps({"id": "own:1", "images": []}) + "\n"
+    assert not (out / "val.jsonl").exists()
+
+
+def test_an_image_one_folder_deeper_than_the_label_says_is_still_found(tmp_path):
+    raw = raw_dir(tmp_path, "data/hiertext/images/test/abc123.jpg", "data/hiertext/images/test/sub/dup.jpg",
+                  "data/hiertext/images/test/other/dup.jpg")
+    assert sobench.locate(raw, "data/hiertext/images/abc123.jpg").name == "abc123.jpg"
+    assert sobench.locate(raw, "data/hiertext/images/other/dup.jpg").parent.name == "other"   # same name twice: by trailing path
+    rec, why = sobench.convert("hiertext_abc123", label(image_url="data/hiertext/images/abc123.jpg"), raw, tmp_path / "out")
+    assert why is None and (tmp_path / "out" / rec["images"][0]).is_file()
+    assert sobench.locate(raw, "data/hiertext/images/nope.jpg") == raw / "data/hiertext/images/nope.jpg"

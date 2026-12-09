@@ -23,10 +23,12 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import subprocess
 import sys
 import tempfile
+import traceback
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -132,6 +134,31 @@ def with_refs_inlined(schema: dict, answer: Any) -> dict:
     return inlined if schema_errors(answer, inlined) == 0 else schema
 
 
+_INDEX: dict[Path, dict[str, list[Path]]] = {}
+
+
+def locate(raw_dir: Path, image_url: str) -> Path:
+    """Where the image of a label is. The label names `data/<dataset>/images/<file>`; the repo's download.py can leave
+    a file one folder deeper (HierText: it moves its `test/` folder INTO `images/`). When the named path is not
+    there, the dataset's folder is searched once by file name, and a name that occurs more than once is matched by its
+    trailing path."""
+    named = raw_dir / image_url
+    if named.exists():
+        return named
+    parts = Path(image_url).parts
+    folder = raw_dir / "data" / parts[1] if len(parts) > 2 and parts[0] == "data" else raw_dir
+    if folder not in _INDEX:
+        index: dict[str, list[Path]] = {}
+        if folder.is_dir():
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    index.setdefault(path.name, []).append(path)
+        _INDEX[folder] = index
+    found = _INDEX[folder].get(Path(image_url).name, [])
+    tail = "/".join(parts[3:]) if len(parts) > 3 else Path(image_url).name
+    return next((p for p in found if p.as_posix().endswith(tail)), found[0] if found else named)
+
+
 def convert(stem: str, label: dict, raw_dir: Path, out_dir: Path, max_chars: int = MAX_CHARS,
             write_image: bool = True) -> tuple[dict | None, str | None]:
     """(record, None), or (None, why it was left out). Writes the image to `out_dir/IMAGE_DIR`."""
@@ -156,7 +183,7 @@ def convert(stem: str, label: dict, raw_dir: Path, out_dir: Path, max_chars: int
     domain = DOMAIN_OF.get(dataset)
     if domain is None:
         return None, "unknown_dataset"
-    source = raw_dir / image_url
+    source = locate(raw_dir, image_url) if write_image else raw_dir / image_url
     name = f"{stem}.jpg"
     if write_image and not (out_dir / IMAGE_DIR / name).is_file():          # a rerun reuses the images already written
         try:
@@ -213,10 +240,43 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     tmp.replace(path)
 
 
+# The repo's download.py, one function per source, and the folder each leaves its images in (under `data/`).
+DOWNLOAD_STEPS = [
+    ("hiertext", "process_hiertext"), ("rico", "process_rico"), ("omnidocbench", "process_omnidocbench"),
+    ("docvqa + infographicvqa", "process_docvqa_infographicvqa"),
+    ("chartmuseum + chartqapro", "process_chartmuseum_chartqapro"), ("vistext", "process_vistext"),
+    ("screenspotpro", "process_screenspotpro"), ("webui", "process_webui"),
+]
+
+
+def download(repo: Path, raw_dir: Path, steps: list[tuple[str, str]] | None = None) -> dict[str, str]:
+    """Runs the repo's download functions into `raw_dir/data`, one source at a time. `{source: "ok" | the error}`.
+    Its own `__main__` passes the relative path `data/`, and its HierText step then runs `tar` on a relative path from
+    inside the target folder, which does not exist there; an absolute folder works for every step. A source that fails
+    does not stop the others: its images are missing, and `build` counts them (and stops when there are too many)."""
+    spec = importlib.util.spec_from_file_location("sobench_download", repo / "download.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    data = (raw_dir / "data").resolve()
+    data.mkdir(parents=True, exist_ok=True)
+    result: dict[str, str] = {}
+    for name, function in steps or DOWNLOAD_STEPS:
+        print(f"[sobench] downloading {name} ...", flush=True)
+        try:
+            getattr(module, function)(str(data))
+            result[name] = "ok"
+        except Exception as error:                                  # one source failing must not lose the others
+            traceback.print_exc()
+            result[name] = f"{type(error).__name__}: {error}"[:300]
+    return result
+
+
 def build(labels: list[tuple[str, dict]], raw_dir: Path, out_dir: Path, *, val_share: float = VAL_SHARE,
           max_chars: int = MAX_CHARS, balance: bool = True, max_share: float | None = None,
-          limit: int | None = None) -> dict[str, Any]:
-    """Converts the labels, appends the records to `out_dir/{train,val}.jsonl` and returns the report."""
+          limit: int | None = None, max_missing_share: float = 0.25) -> dict[str, Any]:
+    """Converts the labels, appends the records to `out_dir/{train,val}.jsonl` and returns the report. Stops before
+    writing anything when more than `max_missing_share` of the instances have no readable image (a download that
+    failed): training on what is left would be a different, smaller dataset than the report says."""
     if limit:
         labels = labels[:limit]
     left_out: Counter = Counter()
@@ -227,6 +287,10 @@ def build(labels: list[tuple[str, dict]], raw_dir: Path, out_dir: Path, *, val_s
             left_out[why] += 1
             continue
         by_split[split_of(record["meta"]["image_url"], val_share)].append(record)
+    missing = left_out["image_missing_or_unreadable"]
+    if labels and missing / len(labels) > max_missing_share:
+        raise RuntimeError(f"{missing} of {len(labels)} instances have no readable image (a download failed?): nothing "
+                           f"was written. Other reasons left out: { {k: v for k, v in left_out.items() if 'image' not in k} }")
     existing = {split: _read_jsonl(out_dir / f"{split}.jsonl") for split in by_split}
     own_train = sum(1 for r in existing["train"] if not str(r.get("id", "")).startswith(ID_PREFIX))
     by_split["train"] = cap_share(by_split["train"], own_train, max_share)
@@ -265,14 +329,16 @@ def main(argv: list[str] | None = None) -> int:
         if not args.clone:
             parser.error(f"{args.repo} not found (use --clone to fetch {REPO_URL})")
         subprocess.run(["git", "clone", "--depth", "1", REPO_URL, str(args.repo)], check=True)
+    downloads: dict[str, str] = {}
     if args.download:
-        args.raw_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run([sys.executable, str((args.repo / "download.py").resolve())],
-                       cwd=args.raw_dir, check=True)
+        downloads = download(args.repo, args.raw_dir)
+        print(json.dumps(downloads, indent=2))
     with tempfile.TemporaryDirectory() as scratch:
         labels = read_labels(labels_dir(args.repo, Path(scratch)))
         report = build(labels, args.raw_dir, args.out, val_share=args.val_share, max_chars=args.max_chars,
                        balance=args.balance == "on", max_share=args.max_share, limit=args.limit)
+    report["download"] = downloads
+    (args.out / "sobench_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0
 
