@@ -436,11 +436,36 @@ TASKS: dict[str, Callable] = {
 _NEEDS_DESCRIBER = {"extract_to_schema"}
 
 
+# A record with a `prebuilt` block ({schema, answer, intent}: an external schema-extraction set such as SO-Bench,
+# corpus/sobench.py) is not built from fields. Its user intent IS the prompt, then the schema, then the instruction that
+# keeps the answer bare JSON. `JSON Schema:` is the marker `schema_from_prompt` looks for.
+INTENT_PROMPT = "{intent}\n\nJSON Schema:\n{schema}\n\nReturn only the JSON object."
+
+
+def _derive_prebuilt(record: dict, rng: random.Random, tasks: list[str] | None) -> list[dict]:
+    if tasks is not None and "extract_to_schema" not in tasks:
+        return []
+    pre = record["prebuilt"]
+    prompt = INTENT_PROMPT.format(intent=pre["intent"], schema=_schema_text(pre["schema"], rng))
+    images = list(record["images"])
+    return [{
+        "id": f"{record['id']}#extract_to_schema0",
+        "task": "extract_to_schema",
+        "images": images,
+        "messages": [
+            {"role": "user", "content": [{"type": "image"} for _ in images] + [{"type": "text", "text": prompt}]},
+            {"role": "assistant", "content": json.dumps(pre["answer"], ensure_ascii=False)},
+        ],
+    }]
+
+
 def derive(record: dict, rng: random.Random, tasks: list[str] | None = None,
            describer: Describer | None = None) -> list[dict]:
     """Every example this record supports, one list entry per (task, target). All randomness (wording,
     schema format, output format, which fields get a question) comes from `rng`, so the caller controls
     reproducibility and can draw a fresh set each epoch."""
+    if record.get("prebuilt"):
+        return _derive_prebuilt(record, rng, tasks)
     examples = []
     for name in tasks or list(TASKS):
         made = TASKS[name](record, rng, describer) if name in _NEEDS_DESCRIBER else TASKS[name](record, rng)

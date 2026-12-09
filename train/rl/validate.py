@@ -51,8 +51,10 @@ def _load(value: Any) -> Any:
 
 # ---- the reference itself -----------------------------------------------------------------------------------
 
-def reference_problems(reference: Any, schema: dict | None) -> list[Problem]:
-    """What is wrong with one reference answer (the plain JSON, as the labels follow it) against its schema."""
+def reference_problems(reference: Any, schema: dict | None, lenient: bool = False) -> list[Problem]:
+    """What is wrong with one reference answer (the plain JSON, as the labels follow it) against its schema.
+    `lenient`: for answers from outside this pipeline (SO-Bench): an integer for a `number` is valid JSON there (the
+    float-only rule is this pipeline's own, for the RL reward), and a date may be any year (a date of birth)."""
     if not isinstance(reference, (dict, list)):
         return [Problem(DROP, "reference_not_json", "", "the reference is not a JSON object or array")]
     out: list[Problem] = []
@@ -65,17 +67,18 @@ def reference_problems(reference: Any, schema: dict | None) -> list[Problem]:
             first = next(iter(Draft202012Validator(schema).iter_errors(reference)))
             out.append(Problem(DROP, "reference_breaks_schema", first.json_path,
                                f"{first.message} ({errors} violation{'s' if errors > 1 else ''})"))
-        from .checks import type_problems                     # an int in a number field, a float in an integer one
-        for problem in type_problems(reference, schema):
-            path, _, detail = problem.partition(": ")
-            out.append(Problem(DROP, "reference_type", path, detail))
+        if not lenient:
+            from .checks import type_problems                 # an int in a number field, a float in an integer one
+            for problem in type_problems(reference, schema):
+                path, _, detail = problem.partition(": ")
+                out.append(Problem(DROP, "reference_type", path, detail))
     for path, value in flatten_raw(reference).items():
-        out.extend(_value_problems(path, value))
+        out.extend(_value_problems(path, value, lenient))
     out.extend(_duplicate_ids(reference))
     return out
 
 
-def _value_problems(path: str, value: Any) -> list[Problem]:
+def _value_problems(path: str, value: Any, lenient: bool = False) -> list[Problem]:
     if isinstance(value, float) and not math.isfinite(value):
         return [Problem(DROP, "not_finite", path, f"{value!r} is not a JSON number")]
     if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) >= MAX_EXACT:
@@ -85,7 +88,7 @@ def _value_problems(path: str, value: Any) -> list[Problem]:
     if "�" in value or any(unicodedata.category(c) in ("Cc", "Co", "Cs") for c in value if c not in "\n\t"):
         return [Problem(DROP, "garbled_text", path, f"{value!r} holds a replacement or control character")]
     for year, month, day in parse_dates(value)[:1]:
-        if year is not None and not YEAR_RANGE[0] <= year <= YEAR_RANGE[1]:
+        if not lenient and year is not None and not YEAR_RANGE[0] <= year <= YEAR_RANGE[1]:
             return [Problem(DROP, "impossible_date", path, f"{value!r} reads as year {year}")]
     if is_null(value):
         return [Problem(WARN, "null_written_as_text", path,
@@ -199,7 +202,7 @@ NOT_ON_PAGE_SHARE = 0.5        # share of checkable values missing from the page
 
 
 def sft_problems(example: dict[str, Any], ocr_texts: list[str] | None = None, count_tokens: Any = None,
-                 max_answer_tokens: int | None = None) -> list[Problem]:
+                 max_answer_tokens: int | None = None, lenient: bool = False) -> list[Problem]:
     """What is wrong with one SFT example ({"task", "messages", "images"}, the answer in the last message).
     `ocr_texts`: the OCR text of its pages, for `support_problems` (left out: that check is skipped).
     `count_tokens(text) -> int` with `max_answer_tokens`: an answer longer than the completion budget is cut in
@@ -226,7 +229,7 @@ def sft_problems(example: dict[str, Any], ocr_texts: list[str] | None = None, co
         answer = json.loads(answer_text)
     except ValueError:
         return out + [Problem(DROP, "answer_not_json", "", "the answer is not bare JSON")]
-    out.extend(reference_problems(answer, schema))
+    out.extend(reference_problems(answer, schema, lenient))
     if ocr_texts is not None and isinstance(answer, (dict, list)):
         out.extend(support_problems(answer, ocr_texts, schema))
     return out

@@ -118,7 +118,7 @@ def clean_records(records: list[dict], processor: Any, seeds: tuple[int, ...] = 
         bad_record = False
         for example in examples:
             for problem in sft_problems(example, ocr_texts=texts, count_tokens=count_tokens,
-                                        max_answer_tokens=max_answer_tokens):
+                                        max_answer_tokens=max_answer_tokens, lenient=bool(record.get("prebuilt"))):
                 if problem.level != DROP:
                     continue
                 bad_record = True

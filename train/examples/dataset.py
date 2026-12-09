@@ -35,7 +35,7 @@ from corpus.progress import Progress
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler, Sampler, SequentialSampler
 
 from ..augment.degrade import degraded_size, plan_example, render, upright_turn, without_effects, COLOUR_LOSS, MARKS
-from ..evaluation.scoring import schema_from_prompt
+from ..evaluation.scoring import schema_errors, schema_from_prompt
 from .answer_format import build_prompt, sample_spec, schema_field_names, wrap_answer, wrap_schema
 from .visual_attributes import absent_keep_rates
 from ..processors import BaseCollator, BaseTransform, DatasetProcessor, NoFittingExample, SequenceTooLong
@@ -102,6 +102,8 @@ class DocumentDataset(Dataset):
         if split == "train":                    # as many "no stamp" as "stamp"; val and test keep the real shares
             keep = absent_keep_rates(self.records)
             self.records = [dict(r, _keep_absent=keep) for r in self.records]
+            # `repeat`: a record that should be drawn more often (corpus/sobench.py balances its domains this way)
+            self.records = [r for r in self.records for _ in range(max(1, int(r.get("repeat", 1))))]
 
     def __len__(self) -> int:
         return len(self.records) * self.samples_per_document
@@ -185,11 +187,17 @@ class DocumentDataset(Dataset):
             spec = replace(spec, rotation_key=None)
         plan = self._plan(example, epoch, index)
         upright = upright_turn(plan[0]) if plan is not None and pages == 1 else 0.0
-        wrapped = wrap_schema(schema, spec)
+        try:
+            wrapped = wrap_schema(schema, spec)
+            answer = wrap_answer(plain, schema, spec, upright=upright)
+        except (KeyError, TypeError, AttributeError):       # a schema the wrapper does not know (no `properties` at the root, ...)
+            return example
+        if schema_errors(json.loads(answer), wrapped):       # None (unreadable) or violations: keep the plain example
+            return example
         messages = [dict(m) for m in example["messages"]]
         messages[0] = dict(messages[0], content=[dict(p) for p in parts])
         messages[0]["content"][text_at]["text"] = build_prompt(parts[text_at]["text"], wrapped, spec)
-        messages[-1] = dict(messages[-1], content=wrap_answer(plain, schema, spec, upright=upright))
+        messages[-1] = dict(messages[-1], content=answer)
         return dict(example, messages=messages)
 
     def _draw(self, epoch: int, index: int) -> dict:

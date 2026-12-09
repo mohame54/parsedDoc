@@ -545,6 +545,8 @@ def cmd_build(args: argparse.Namespace) -> None:
     dataset = DocumentDataset(args.root, args.split, DatasetProcessor(tasks=["extract_to_schema"], visual_attributes=False),
                               samples_per_document=args.samples_per_document, max_documents=args.max_documents,
                               seed=args.seed, exclude_languages=args.exclude_languages)
+    if not args.include_sobench:        # no fields to mask (RL hides values it can find by OCR): not RL data (corpus/sobench.py)
+        dataset.records = [r for r in dataset.records if not str(r.get("id", "")).startswith("sobench:")]
     out_dir = Path(args.out)
     stats: collections.Counter = collections.Counter()
     gpus = 1
@@ -750,6 +752,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--root", required=True, help="the export folder with train.jsonl")
     b.add_argument("--out", required=True, help="where the RL data is written")
     b.add_argument("--split", default="train")
+    b.add_argument("--include-sobench", action="store_true",
+                   help="also build rows from SO-Bench records (left out by default: they have no fields to mask)")
     b.add_argument("--exclude-languages", nargs="*", default=None,
                    help="language codes left out, as in the SFT config (e.g. de)")
     b.add_argument("--level", choices=["soft", "strong", "real"], default="strong",
