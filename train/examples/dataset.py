@@ -36,7 +36,7 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSamp
 
 from ..augment.degrade import degraded_size, plan_example, render, upright_turn, without_effects, COLOUR_LOSS, MARKS
 from ..evaluation.scoring import schema_from_prompt
-from .answer_format import build_prompt, sample_spec, wrap_answer, wrap_schema
+from .answer_format import build_prompt, sample_spec, schema_field_names, wrap_answer, wrap_schema
 from .visual_attributes import absent_keep_rates
 from ..processors import BaseCollator, BaseTransform, DatasetProcessor, NoFittingExample, SequenceTooLong
 
@@ -59,6 +59,7 @@ class DocumentDataset(Dataset):
             augment: str = "off",
             augment_p: float = 0.0,
             extended_p: float = 0.0,
+            clean: bool = False,
         ):
         """fits(page_sizes, prompt, label) -> bool: when given (make_loader passes the transform's), a drawn
         example that would not fit the length limit is never returned. Another task / format is drawn for
@@ -79,7 +80,13 @@ class DocumentDataset(Dataset):
         self.dropped_examples = 0
         self.skipped_documents = 0
         self._sizes: dict[str, tuple[int, int]] = {}
-        path = self.root / f"{split}.jsonl"
+        # `clean`: the SFT-cleaned file (train/examples/clean.py). A split without one is read as it is, with a warning.
+        path = self.root / f"{split}.clean.jsonl" if clean else self.root / f"{split}.jsonl"
+        if clean and not path.exists():
+            if not (self.root / f"{split}.jsonl").exists():
+                raise FileNotFoundError(f"{path} not found. Run `python -m train.examples.clean {self.root}` first.")
+            logging.getLogger(__name__).warning("%s not found: reading the uncleaned %s.jsonl", path.name, split)
+            path = self.root / f"{split}.jsonl"
         if not path.exists():
             raise FileNotFoundError(f"{path} not found. Run `labeller export` first "
                                     "(add --include-unverified for unverified licences).")
@@ -161,12 +168,12 @@ class DocumentDataset(Dataset):
         if self.extended_p <= 0 or example["task"] != "extract_to_schema":
             return example
         rng = random.Random(f"{self.seed}:{epoch}:{index}:{example['id']}:extended")
-        spec = sample_spec(rng, self.extended_p)
+        parts = example["messages"][0]["content"]
+        text_at = max((i for i, part in enumerate(parts) if part["type"] == "text"), default=None)
+        schema = schema_from_prompt(parts[text_at]["text"]) if text_at is not None else None
+        spec = sample_spec(rng, self.extended_p, avoid=schema_field_names(schema))  # no wrapper key that is a field name
         if spec is None:
             return example
-        parts = example["messages"][0]["content"]
-        text_at = max(i for i, part in enumerate(parts) if part["type"] == "text")
-        schema = schema_from_prompt(parts[text_at]["text"])
         try:
             plain = json.loads(example["messages"][-1]["content"])
         except ValueError:

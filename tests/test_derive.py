@@ -154,6 +154,10 @@ def test_number_and_checkbox_values_are_typed_to_match_the_schema():
 
     f = lambda t, v, st="extracted": {"data_type": t, "normalized_value": v, "raw_value": v, "status": st}  # noqa: E731
     assert typed_value(f("number", "1,200.50")) == ("number", 1200.5)
+    for text in ("2", "2.0", "2.00", "1,200"):                           # a whole number is still a float, never an int
+        kind, value = typed_value(f("number", text))
+        assert kind == "number" and type(value) is float, text
+    assert typed_value(f("number", "12345678901234567890")) == ("string", "12345678901234567890")   # too long for a float
     assert typed_value(f("number", "007")) == ("string", "007")          # leading zeros are identifiers, not numbers
     assert typed_value(f("number", "n/a")) == ("string", "n/a")
     assert typed_value(f("boolean", "[x]")) == ("boolean", True)

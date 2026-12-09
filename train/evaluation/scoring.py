@@ -7,6 +7,7 @@ import json
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 ID_KEYS = ("name", "id", "field", "key", "field_id", "table_id", "figure_id", "element_id", "row_id", "label")
@@ -50,20 +51,69 @@ def record_label(item: Any, index: int) -> str:
     return str(index)
 
 
-def flatten(value: Any, prefix: str = "") -> dict[str, str]:
-    """{path: normalised leaf}. A list of records is keyed by each record's name / id, so order does not matter."""
-    out: dict[str, str] = {}
+def record_labels(items: list) -> list[str]:
+    """`record_label` of every item of one list, made unique: a second record with the same id is `id=a#2`, a third
+    `id=a#3`. Without this, records that share an id had one path and only the last was scored: the others could be
+    left out (or be wrong) for free. Use this, not `record_label`, wherever a whole list is walked."""
+    seen: Counter = Counter()
+    out = []
+    for index, item in enumerate(items):
+        label = record_label(item, index)
+        seen[label] += 1
+        out.append(label if seen[label] == 1 else f"{label}#{seen[label]}")
+    return out
+
+
+def flatten_raw(value: Any, prefix: str = "") -> dict[str, Any]:
+    """{path: leaf exactly as it was written} (a number stays a number). Same paths as `flatten`."""
+    out: dict[str, Any] = {}
     if value is GAP:
         return out
     if isinstance(value, dict):
         for key, item in value.items():
-            out.update(flatten(item, f"{prefix}.{key}" if prefix else str(key)))
+            out.update(flatten_raw(item, f"{prefix}.{key}" if prefix else str(key)))
     elif isinstance(value, list):
-        for index, item in enumerate(value):
-            out.update(flatten(item, f"{prefix}[{record_label(item, index)}]"))
+        for label, item in zip(record_labels(value), value):
+            out.update(flatten_raw(item, f"{prefix}[{label}]"))
     else:
-        out[prefix] = normalise("" if value is None else value)
+        out[prefix] = value
     return out
+
+
+def flatten(value: Any, prefix: str = "") -> dict[str, str]:
+    """{path: normalised leaf}. A list of records is keyed by each record's name / id, so order does not matter."""
+    return {path: normalise("" if leaf is None else leaf) for path, leaf in flatten_raw(value, prefix).items()}
+
+
+def json_kind(value: Any) -> str:
+    """The JSON type of a leaf: null, boolean, integer, number, string. A bool is not a number, and `2` (integer) is
+    not `2.0` (number): the text of the JSON differs, and so does what a program reading it gets."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    return "string" if isinstance(value, str) else "other"
+
+
+def schema_literals(schema: Any) -> set[str]:
+    """Every string a JSON Schema fixes with `enum` or `const` (the allowed words of a Literal field)."""
+    found: set[str] = set()
+    if isinstance(schema, dict):
+        for key, item in schema.items():
+            if key == "enum" and isinstance(item, list):
+                found.update(v for v in item if isinstance(v, str))
+            elif key == "const" and isinstance(item, str):
+                found.add(item)
+            else:
+                found |= schema_literals(item)
+    elif isinstance(schema, list):
+        for item in schema:
+            found |= schema_literals(item)
+    return found
 
 
 def _f1(predicted: set, reference: set) -> float:
@@ -115,6 +165,13 @@ CURRENCY = (r"(?:us\$|ca\$|au\$|nz\$|hk\$|s\$|r\$|[$€£¥₹₩₽¢]|"
 def parse_number(text: Any) -> float | None:
     """A number written the way documents write them: `$1,234.50`, `1.234,50 EUR`, `(12)`, `15%`, `7569000.0`.
     Only a sign, parentheses, a percent sign and a known currency may surround the digits."""
+    value = parse_decimal(text)
+    return None if value is None else float(value)
+
+
+def parse_decimal(text: Any) -> Decimal | None:
+    """`parse_number` as an exact Decimal: every digit kept, so `5551234567` and `5551234569`, or two 20-digit ids
+    that differ in the last digit, are different numbers (a float, compared with a tolerance, made them equal)."""
     s = str(text).replace(" ", " ").strip()
     if not s:
         return None
@@ -149,25 +206,27 @@ def parse_number(text: Any) -> float | None:
             return None
         s = s.replace(".", "")
     try:
-        value = float(s)
-    except ValueError:
+        value = Decimal(s)
+    except (InvalidOperation, ValueError):
         return None
     return -value if negative else value
 
 
-def _number_readings(text: Any, value: float) -> list[float]:
+def _number_readings(text: Any, value: Decimal) -> list[Decimal]:
     """Every number the text can mean: a single mark before exactly three digits (`1.234`) is a decimal point in one
     country and a thousands separator in another, so both count."""
     digits = re.search(r"(?<![\d.,])[1-9]\d{0,2}[.,]\d{3}(?![\d.,])", str(text))
     if not digits:
         return [value]
-    whole = float(re.sub(r"[.,]", "", digits[0]))
-    sign = -1.0 if value < 0 else 1.0
-    return [value, sign * whole, sign * whole / 1000]
+    whole = Decimal(re.sub(r"[.,]", "", digits[0]))
+    sign = -1 if value < 0 else 1
+    return [value, sign * whole, sign * whole.scaleb(-3)]
 
 
-def _numbers_agree(a: list[float], b: list[float]) -> bool:
-    return any(abs(x - y) <= 1e-9 * max(1.0, abs(y)) for x in a for y in b)
+def _numbers_agree(a: list[Decimal], b: list[Decimal]) -> bool:
+    """Exactly the same number (`12.50` = `12.5`). No tolerance: the values come from text, not from arithmetic, and a
+    relative one let every digit past the ninth differ."""
+    return any(x == y for x in a for y in b)
 
 
 def _year(text: str) -> int:
@@ -257,7 +316,7 @@ def value_credit(predicted: str, reference: str) -> float:
     p_null, r_null = is_null(predicted), is_null(reference)
     if p_null or r_null:
         return 1.0 if p_null and r_null else 0.0
-    x, y = parse_number(predicted), parse_number(reference)
+    x, y = parse_decimal(predicted), parse_decimal(reference)
     if x is not None and y is not None:                    # before `squash`, which would drop signs and decimal marks
         return 1.0 if _numbers_agree(_number_readings(predicted, x), _number_readings(reference, y)) else 0.0
     a, b = squash(predicted), squash(reference)
@@ -297,8 +356,8 @@ def _match_values(predicted: dict[str, str], reference: dict[str, str]) -> dict[
 
 
 def _strict_key(value: str) -> str:
-    number = parse_number(value) if value else None
-    return f"#{number!r}" if number is not None else ("" if is_null(value) else value)
+    number = parse_decimal(value) if value else None
+    return f"#{number.normalize()}" if number is not None else ("" if is_null(value) else value)
 
 
 def soft_f1(predicted: dict[str, str], reference: dict[str, str]) -> float:
@@ -347,29 +406,49 @@ def align(predicted: Any, reference: Any) -> Any:
     """The prediction with every list that has no ids (line items, table rows) put in the reference's order: each
     predicted item is paired with the reference item it matches best, so `[b, a]` against `[a, b]` is not wrong.
     Items nothing matches go after the reference's, and a reference item nothing matches leaves a hole."""
+    return align_with(predicted, reference)[0]
+
+
+def align_with(predicted: Any, reference: Any, *parallel: Any) -> tuple[Any, tuple]:
+    """`align`, and every tree in `parallel` (same shape as `predicted`: the confidences, the reasons) moved the same
+    way, so it stays with its item when a list is reordered. A hole gets None in every parallel tree."""
     if isinstance(predicted, dict) and isinstance(reference, dict):
-        return {k: align(v, reference[k]) if k in reference else v for k, v in predicted.items()}
+        out: dict = {}
+        outs: list[dict] = [{} for _ in parallel]
+        for k, v in predicted.items():
+            subs = tuple(p.get(k) if isinstance(p, dict) else None for p in parallel)
+            value, subs = align_with(v, reference[k], *subs) if k in reference else (v, subs)
+            out[k] = value
+            for o, sub in zip(outs, subs):
+                o[k] = sub
+        return out, tuple(outs)
     if not (isinstance(predicted, list) and isinstance(reference, list)) or not reference or _has_id(reference):
-        return predicted
+        return predicted, parallel
+
+    def at(i: int) -> tuple:
+        return tuple(p[i] if isinstance(p, list) and i < len(p) else None for p in parallel)
+
     scored = []
     for i, p_item in enumerate(predicted):
         p_flat = flatten(align(p_item, reference[min(i, len(reference) - 1)]))
         for j, r_item in enumerate(reference):
             scored.append((soft_f1(p_flat, flatten(r_item)), -abs(i - j), i, j))
-    placed: dict[int, Any] = {}
+    placed: dict[int, tuple] = {}
     used: set[int] = set()
     for credit, _, i, j in sorted(scored, reverse=True):
         if credit > 0 and i not in used and j not in placed:
-            placed[j] = align(predicted[i], reference[j])
+            placed[j] = align_with(predicted[i], reference[j], *at(i))
             used.add(i)
-    leftover = [align(item, reference[0]) if isinstance(item, (dict, list)) else item
+    leftover = [align_with(item, reference[0], *at(i)) if isinstance(item, (dict, list)) else (item, at(i))
                 for i, item in enumerate(predicted) if i not in used]
     # unmatched predicted items fill the reference's holes in order, then go after it
-    out = [placed.get(j, GAP) for j in range(len(reference))]
+    hole = (GAP, tuple(None for _ in parallel))
+    out = [placed.get(j, hole) for j in range(len(reference))]
     for j in range(len(reference)):
-        if out[j] is GAP and leftover:
+        if out[j] is hole and leftover:
             out[j] = leftover.pop(0)
-    return out + leftover
+    items = out + leftover
+    return [value for value, _ in items], tuple([subs[n] for _, subs in items] for n in range(len(parallel)))
 
 
 def schema_from_prompt(prompt: str) -> dict | None:
@@ -384,15 +463,25 @@ def schema_from_prompt(prompt: str) -> dict | None:
         return None
 
 
-def schema_score(answer: Any, schema: dict | None) -> float:
-    """1.0 when the answer validates against the schema (types, required keys, no extra keys), less for every
-    violation. A number written as a string, a missing key or an invented one are all violations."""
-    if schema is None:
-        return 1.0
+def schema_errors(answer: Any, schema: dict | None) -> int | None:
+    """How many ways the answer breaks the schema; None when the schema itself cannot be used (not a valid JSON
+    Schema, or the validator fails on it), so a broken schema can be told apart from a perfect answer."""
     from jsonschema import Draft202012Validator
     try:
-        errors = sum(1 for _ in Draft202012Validator(schema).iter_errors(answer))
-    except Exception:                                        # a schema the validator cannot read: do not punish
+        Draft202012Validator.check_schema(schema)
+        return sum(1 for _ in Draft202012Validator(schema).iter_errors(answer))
+    except Exception:
+        return None
+
+
+def schema_score(answer: Any, schema: dict | None) -> float:
+    """1.0 when the answer validates against the schema (types, required keys, no extra keys), less for every
+    violation. A number written as a string, a missing key or an invented one are all violations. A schema the
+    validator cannot read scores 1.0 (the answer is not punished for a data bug; `schema_errors` reports it)."""
+    if schema is None:
+        return 1.0
+    errors = schema_errors(answer, schema)
+    if errors is None:
         return 1.0
     return 1.0 if not errors else 1.0 / (1.0 + errors)
 

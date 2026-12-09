@@ -1,0 +1,27 @@
+# The RL reward's hyper-parameters (train/rl/reward.py: RewardConfig). Used with
+#   python -m train.rl train|eval|check ... --reward-config config/reward.yaml
+# or as a `reward:` section of any YAML file. A setting left out keeps its default; an unknown key is an error.
+# These are the values the reward was designed with, not tuned on data. Change one at a time and watch
+# quality/exact_accuracy_* (exact accuracy), which is what the reward must not trade away.
+reward:
+  lam: 1.0              # a wrong value on a readable field costs this
+  partial_wrong: 0.5    # ... on a field that is only hard to read
+  blank: 0.5            # a null on a readable field (kept above a coin flip so leaving fields empty does not pay)
+  partial_blank: 0.25   # a null on a hard-to-read field
+  near_miss: 0.3        # most a close-but-not-equal value can earn
+  type_factor: 0.5      # share of credit kept by a value of the wrong JSON type / literal case / form
+  correct_credit: 1.0   # only full credit counts as correct
+  blank_brier: 0.25     # calibration entry of a null (a coin flip stated as 0.5)
+  brier_w: 1.0          # weight of the calibration term on damaged and unreadable fields
+  unreadable_correct: 0.25   # an unreadable field answered right
+  unreadable_null: 0.5       # an unreadable field left null (abstaining is best)
+  low_max: 0.4          # stated confidence <= this is "low", <= medium_max "medium", above "high"
+  medium_max: 0.75
+  rot_tol: 10.0         # degrees of rotation error that still earn partial credit
+  weights:              # share of each part of the total (renormalised over the parts present)
+    content: 0.55
+    damaged: 0.3
+    calibration: 0.2
+    schema: 0.1
+    rotation: 0.1
+    reason: 0.05

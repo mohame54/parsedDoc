@@ -38,6 +38,7 @@ def _sections(fields: list[dict]) -> dict[str, list[dict]]:
 
 
 _NUMBER = re.compile(r"[-+]?(0|[1-9]\d*)(\.\d+)?")
+MAX_EXACT = 2 ** 53        # a float holds every whole number below this exactly; longer digit strings (ids) stay text
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TRUE = {"true", "yes", "y", "[x]", "x", "checked"}
 _FALSE = {"false", "no", "n", "[ ]", "unchecked"}
@@ -45,7 +46,9 @@ _FALSE = {"false", "no", "n", "[ ]", "unchecked"}
 
 def typed_value(field: dict) -> tuple[str, Any]:
     """(JSON type, value) for one field. The value is coerced to its declared data_type when it is well
-    formed (numbers, checkboxes); otherwise it stays the text as written and the type is "string". The
+    formed (numbers, checkboxes); otherwise it stays the text as written and the type is "string". A "number" is
+    always a float (`2` -> 2.0): the structural counts (page, column, spans) are the only integers, and they are
+    built with int() elsewhere. The
     schema and the answer both come from here, so the answer always validates against its own schema."""
     declared = _JSON_TYPE.get(field["data_type"], "string")
     if field.get("status") != "extracted":
@@ -58,8 +61,8 @@ def typed_value(field: dict) -> tuple[str, Any]:
     text = str(text).strip()
     if declared == "number":
         cleaned = text.replace(",", "")
-        if _NUMBER.fullmatch(cleaned):
-            return "number", float(cleaned) if "." in cleaned else int(cleaned)
+        if _NUMBER.fullmatch(cleaned) and abs(float(cleaned)) < MAX_EXACT:
+            return "number", float(cleaned)                    # always a float: `2` is written 2.0, as `12.00` is
     elif declared == "boolean":
         low = text.lower()
         if low in _TRUE:

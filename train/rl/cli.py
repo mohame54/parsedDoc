@@ -43,7 +43,7 @@ from ..evaluation.scoring import schema_from_prompt, suspicious_reference
 from ..training.hub import state_name
 from ..training.metrics import HistoryLog
 from .data import OCR_MODELS, build_example, configure_ocr, fetch_ocr_models, rapidocr_lines, rapidocr_text, require_cuda_ocr
-from .reward import history_metrics, score_rl
+from .reward import RewardConfig, history_metrics, score_rl
 
 log = logging.getLogger("train.rl")
 
@@ -269,18 +269,31 @@ def _load(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) and value else None
 
 
-def score_batch(completions: Any, columns: dict[str, Any]) -> list[dict[str, Any]]:
+def score_batch(completions: Any, columns: dict[str, Any], cfg: RewardConfig | None = None) -> list[dict[str, Any]]:
     """`score_rl` for every completion, each with its own row of the dataset columns (they arrive as lists)."""
     return [score_rl(completion_text(completion), columns["reference"][i], _load(columns["spec"][i]),
                      states=_load(columns["states"][i]) or {}, upright=columns["upright"][i],
                      tags=_load(columns["tags"][i]) or {}, prompt_schema=_load(columns["prompt_schema"][i]),
-                     damaged=(_load(columns["damaged"][i]) or []) if "damaged" in columns else [])
+                     damaged=(_load(columns["damaged"][i]) or []) if "damaged" in columns else [], cfg=cfg)
             for i, completion in enumerate(completions or [])]
 
 
 def reward_function(prompts=None, completions=None, **columns) -> list[float]:  # TRL: reward_funcs signature
     """The reward of every completion. The dataset columns arrive as lists, one entry per completion."""
     return [r["total"] for r in score_batch(completions, columns)]
+
+
+def reward_function_for(cfg: RewardConfig) -> Callable[..., list[float]]:
+    """`reward_function` with the hyper-parameters of `cfg`."""
+    def reward(prompts=None, completions=None, **columns) -> list[float]:
+        return [r["total"] for r in score_batch(completions, columns, cfg)]
+    reward.__name__ = "reward_rl"
+    return reward
+
+
+def reward_config(args: argparse.Namespace) -> RewardConfig:
+    """The reward's hyper-parameters: `--reward-config` (a YAML file), else the defaults."""
+    return RewardConfig.load(getattr(args, "reward_config", None))
 
 
 class RewardTracker:
@@ -290,16 +303,17 @@ class RewardTracker:
 
     __name__ = "reward_rl"                                         # TRL logs the mean reward under this name
 
-    def __init__(self) -> None:
+    def __init__(self, cfg: RewardConfig | None = None) -> None:
+        self.cfg = cfg
         self.rows: list[dict[str, Any]] = []
 
     def __call__(self, prompts=None, completions=None, **columns) -> list[float]:
-        results = score_batch(completions, columns)
+        results = score_batch(completions, columns, self.cfg)
         self.rows.extend(results)
         return [r["total"] for r in results]
 
     def drain(self) -> dict[str, float]:
-        metrics, self.rows = history_metrics(self.rows), []
+        metrics, self.rows = history_metrics(self.rows, self.cfg or RewardConfig()), []
         return metrics
 
 
@@ -387,7 +401,7 @@ def make_trainer_callback(recorder: RLCheckpointRecorder):
 
 
 def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, model: Any,
-                  max_completion_tokens: int, out_dir: Path) -> dict[str, Any]:
+                  max_completion_tokens: int, out_dir: Path, cfg: RewardConfig | None = None) -> dict[str, Any]:
     """Generates an answer for every RL row and scores it the way training does. Writes `predictions.jsonl` and
     `metrics.json`. A cut-off answer scores as an invalid one; rows longer than the transform allows are counted."""
     from corpus.images import load_page
@@ -425,9 +439,10 @@ def evaluate_rows(rows: list[dict[str, Any]], data_dir: Path, evaluator: Any, mo
     scored = ["" if cut else answer for answer, cut in zip(answers, cut_off)]
     columns = {key: [row[key] for row in used] for key in ("reference", "spec", "states", "upright", "tags",
                                                            "prompt_schema", "damaged")}
-    results = score_batch(scored, columns)
+    cfg = cfg or RewardConfig()
+    results = score_batch(scored, columns, cfg)
     metrics = {"examples": len(used), "skipped_too_long": too_long, "cut_off": sum(cut_off) / len(used),
-               "reward/total": sum(r["total"] for r in results) / len(results), **history_metrics(results)}
+               "reward/total": sum(r["total"] for r in results) / len(results), **history_metrics(results, cfg)}
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = [{"id": row["id"], "prediction": answer, "reference": row["reference"], "states": row["states"],
               "cut_off": cut, "reward": result["total"], "parts": result["parts"]}
@@ -461,7 +476,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
         build_transform(settings), batch_adapter_for(settings.model_id), [], batch_size=args.batch_size,
         max_new_tokens=args.max_completion_tokens, precision=settings.precision)
     try:
-        metrics = evaluate_rows(rows, data_dir, evaluator, model, args.max_completion_tokens, Path(args.out))
+        metrics = evaluate_rows(rows, data_dir, evaluator, model, args.max_completion_tokens, Path(args.out),
+                                reward_config(args))
     finally:
         dd.cleanup()
     if metrics:
@@ -616,7 +632,7 @@ def cmd_check(args: argparse.Namespace) -> None:
     checks = []
     if args.only != "model":
         checks = rl_checks.preflight(rows, data_dir, args.max_completion_tokens, args.batch_size, args.grad_accum,
-                                     args.num_generations, reward_function,
+                                     args.num_generations, reward_function_for(reward_config(args)),
                                      model_id=args.model_id if args.processor else None, ocr_mode=args.ocr_mode)
     elif not rows:
         checks = [rl_checks.Check("data rows", "fail", f"no rows in {data_dir}: nothing to generate from")]
@@ -631,7 +647,7 @@ def cmd_train(args: argparse.Namespace) -> None:
     rows = load_rows(Path(args.data))
     if not args.skip_checks:
         checks = rl_checks.preflight(rows, Path(args.data), args.max_completion_tokens, args.batch_size,
-                                     args.grad_accum, args.num_generations, reward_function,
+                                     args.grad_accum, args.num_generations, reward_function_for(reward_config(args)),
                                      model_id=args.model_id, ocr_mode=args.ocr_mode)
         print(rl_checks.report(checks))
         if rl_checks.failed(checks):
@@ -658,7 +674,9 @@ def cmd_train(args: argparse.Namespace) -> None:
         hub = HubPusher(args.hub_repo, token=args.hub_token, private=args.hub_private, every_save=args.hub_every_save,
                         run_config=run_config, stage_dir=Path(args.out_dir) / "hub_stage", prefix=prefix,
                         keep_last=args.hub_keep_last, state=args.hub_state)
-    tracker = RewardTracker()
+    cfg = reward_config(args)
+    run_config["reward"] = cfg.to_dict()                          # the reward this run trained against
+    tracker = RewardTracker(cfg)
     recorder = RLCheckpointRecorder(
         args.out_dir, prefix=prefix, tracker=tracker, hub=hub, run_config=run_config, reports=args.reports,
         lineage=lambda: wrapper.lineage, scalars=component_writer(args.out_dir),
@@ -687,6 +705,9 @@ def cmd_train(args: argparse.Namespace) -> None:
 def _model_args(p: argparse.ArgumentParser) -> None:
     """How the model is built: shared by `train` and `check` so the check loads exactly what the run will."""
     p.add_argument("--model-id", default=DEFAULT_MODEL)
+    p.add_argument("--reward-config", default=None,
+                   help="YAML file with the reward's hyper-parameters (a `reward:` section or the whole file; see "
+                        "config/reward.yaml). Default: the built-in values")
     p.add_argument("--sft-checkpoint", default=None,
                    help="start from this earlier adapter (.pt, or hf://user/repo/sft_step_0000200/adapter_state.pt): it is "
                         "merged into the base and a NEW LoRA (--lora-r ...) is attached for this stage")

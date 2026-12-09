@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from ..evaluation.scoring import flatten, is_null, record_label
+from ..evaluation.scoring import flatten, is_null, json_kind, record_labels
 from ..examples.answer_format import AnswerSpec, wrap_answer
 from .reward import reward_rl, score_rl
 
@@ -60,7 +60,7 @@ def _null_out(node: Any, paths: set[str], prefix: str = "") -> Any:
     if isinstance(node, dict):
         return {k: _null_out(v, paths, f"{prefix}.{k}" if prefix else str(k)) for k, v in node.items()}
     if isinstance(node, list):
-        return [_null_out(v, paths, f"{prefix}[{record_label(v, i)}]") for i, v in enumerate(node)]
+        return [_null_out(v, paths, f"{prefix}[{label}]") for label, v in zip(record_labels(node), node)]
     return None if prefix in paths else node
 
 
@@ -102,6 +102,24 @@ def _score(row: dict[str, Any], answer: str) -> dict[str, Any]:
 
 
 # ---- data ------------------------------------------------------------------------------------------------
+
+def type_problems(value: Any, schema: Any, path: str = "") -> list[str]:
+    """Leaves of `value` whose JSON type is not the one `schema` declares. JSON Schema cannot tell `2` from `2.0`
+    (both are valid integers and numbers), so this looks at the Python type: an `integer` field must be an int, a
+    `number` field a float, a `string` a string, a `boolean` a bool, and null is allowed where the schema allows it."""
+    if not isinstance(schema, dict):
+        return []
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        return [p for k, v in value.items() for p in type_problems(v, props.get(k), f"{path}.{k}" if path else k)]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value) for p in type_problems(v, schema.get("items"), f"{path}[{i}]")]
+    declared = schema.get("type")
+    declared = declared if isinstance(declared, list) else [declared] if declared else []
+    if not declared or json_kind(value) in declared or (value is None and "null" in declared):
+        return []
+    return [f"{path}: {value!r} is a {json_kind(value)}, the schema says {'/'.join(declared)}"]
+
 
 def _decode_sample(n: int) -> set[int]:
     """The rows whose image is decoded in full: evenly spaced, first and last included. Decoding every image
@@ -163,6 +181,14 @@ def check_data(rows: list[dict[str, Any]], data_dir: Path, max_completion_tokens
     out.append(Check("reward ordering", "fail" if bad_order else "pass",
                      f"{len(bad_order)} rows where the best answer does not beat guessing / abstaining, e.g. {bad_order[0]}"
                      if bad_order else "on every row the best answer beats inventing values and abstaining on all"))
+    bad_types = [(row["id"], problems[0]) for row in rows
+                 if (problems := type_problems(json.loads(row["reference"]), json.loads(row["base_schema"])))]
+    out.append(Check("reference types", "fail" if bad_types else "pass",
+                     f"{len(bad_types)} of {len(rows)} references have a value whose type is not the schema's (an int where the "
+                     f"schema says number, ...), e.g. {bad_types[0][0]}: {bad_types[0][1]}. Rebuild the RL data"
+                     if bad_types else "every reference value has exactly the JSON type its schema declares"))
+    from .validate import validity_checks                     # every row safe to train on
+    out.extend(validity_checks(rows))
     out.append(Check("answer schema", "fail" if bad_schema else "pass",
                      f"{len(bad_schema)} best answers do not validate against their own prompt schema, e.g. {bad_schema[0]}"
                      if bad_schema else "every best answer validates against the schema its prompt shows"))

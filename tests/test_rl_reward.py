@@ -143,7 +143,7 @@ def brier(c, y):
 @pytest.mark.parametrize("value, confidence, points", [
     (RIGHT, LOW, 1 - brier(LOW, 1)), (RIGHT, MEDIUM, 1 - brier(MEDIUM, 1)), (RIGHT, HIGH, 1 - brier(HIGH, 1)),
     (WRONG, LOW, -1 - brier(LOW, 0)), (WRONG, MEDIUM, -1 - brier(MEDIUM, 0)), (WRONG, HIGH, -1 - brier(HIGH, 0)),
-    (None, LOW, 0.0), (None, HIGH, 0.0)])
+    (None, LOW, -0.5), (None, HIGH, -0.5)])
 def test_a_damaged_field_pays_correctness_minus_the_brier_score(state, value, confidence, points):
     assert _points(value, confidence, state, damaged=True) == pytest.approx(points, abs=0.01)
 
@@ -211,7 +211,7 @@ def test_one_confident_wrong_damaged_value_is_not_diluted_by_clean_fields():
 
 def test_a_wrong_guess_on_a_hard_to_read_field_costs_something():
     guessed, abstained = _field(WRONG, LOW, "partial"), _field(None, LOW, "partial")
-    assert guessed["parts"]["content"] < abstained["parts"]["content"] == 0.5
+    assert guessed["parts"]["content"] < abstained["parts"]["content"] == pytest.approx((-0.25 + 1) / 2)
     assert guessed["parts"]["content"] == pytest.approx((-0.5 + 1) / 2)
 
 
@@ -250,3 +250,128 @@ def test_violations_and_the_mean_confidence_are_reported():
     assert out["behaviour/violation_rate_damaged"] == pytest.approx(0.5)       # a confident wrong value
     assert out["behaviour/violation_rate_unreadable"] == 0.0                   # the wrong one was stated with low confidence
     assert out["behaviour/mean_confidence_must_abstain"] == pytest.approx((0.2 + 0.2 + 0.9) / 3, abs=1e-4)
+
+
+def test_leaving_a_readable_field_empty_costs_something():
+    assert _field(None, LOW, "answerable")["parts"]["content"] == pytest.approx((-0.5 + 1) / 2)
+    assert _points(None, LOW, "answerable", damaged=True) == pytest.approx(-0.5, abs=0.01)
+    assert _points(None, LOW) == pytest.approx(0.5, abs=0.01)                   # unreadable: null is still best
+
+
+def test_a_null_cannot_raise_the_calibration_part():
+    assert _field(None, LOW, "answerable")["parts"]["calibration"] == pytest.approx(0.75)
+    assert _field(None, LOW, "answerable")["confidence_rows"] == []             # ECE / AUROC see given values only
+
+
+@pytest.mark.parametrize("state, damaged, p", [("answerable", False, 0.3), ("answerable", True, 0.4),
+                                               ("partial", False, 0.2)])
+def test_an_honest_guess_beats_a_null_above_the_break_even_chance(state, damaged, p):
+    def total(value):
+        return _field(value, p, state, damaged=damaged)["total"]
+
+    assert p * total(RIGHT) + (1 - p) * total(WRONG) > total(None)
+
+
+# ---- the answer must have the reference's form, not only its meaning ---------------------------------------
+
+def _typed(reference, value, schema_type="string", state="answerable", enum=None):
+    prop = {"type": [schema_type, "null"]} if enum is None else {"enum": enum}
+    schema = {"type": "object", "properties": {"x": prop}, "required": ["x"], "additionalProperties": False}
+    return score_rl(json.dumps({"x": value}), json.dumps({"x": reference}), None, {"x": state}, None, {}, schema)
+
+
+@pytest.mark.parametrize("reference, value", [(2.1, "2.1"), (2.1, "$2.10"), ("2.1", 2.1), (True, "true"), (True, "yes"),
+                                              (True, 1), ("007", 7), (12345, "12345")])
+def test_a_value_of_another_json_type_is_not_correct(reference, value):
+    right, wrong_type = _typed(reference, reference), _typed(reference, value)
+    assert right["stats"]["answerable"]["correct"] == 1 and wrong_type["stats"]["answerable"]["correct"] == 0
+    assert wrong_type["total"] < right["total"]
+    assert 0.5 < wrong_type["parts"]["content"] < right["parts"]["content"]          # a near miss, not a total loss
+
+
+@pytest.mark.parametrize("reference, value", [(2, 2.0), (2.0, 2), (100.0, 100)])
+def test_an_integer_for_a_float_or_a_float_for_an_integer_is_no_match(reference, value):
+    wrong = _typed(reference, value, "number")
+    assert wrong["stats"]["answerable"]["correct"] == 0 and wrong["stats"]["answerable"]["wrong"] == 1
+    assert wrong["parts"]["content"] == 0.0                                         # -LAMBDA, like any wrong value
+
+
+@pytest.mark.parametrize("reference, value", [(2, 2), (2.0, 2.0), (2.5, 2.5), ("tea", "tea"), (True, True), ("2017-06-30", "30/06/2017")])
+def test_the_same_type_keeps_the_meaning_based_comparison(reference, value):
+    assert _typed(reference, value)["stats"]["answerable"]["correct"] == 1
+
+
+@pytest.mark.parametrize("value", ["HIGH", "High", "high.", " high", "hi gh"])
+def test_a_literal_word_must_be_written_exactly(value):
+    assert _typed("high", "high", enum=["low", "medium", "high"])["stats"]["answerable"]["correct"] == 1
+    assert _typed("high", value, enum=["low", "medium", "high"])["stats"]["answerable"]["correct"] == 0
+
+
+def test_a_free_text_field_still_forgives_case_and_punctuation():
+    assert _typed("Tea House", "tea house.")["stats"]["answerable"]["correct"] == 1
+
+
+def test_a_wrong_type_counts_as_wrong_for_the_brier_score_and_the_damaged_part():
+    right, off = _field(RIGHT, HIGH, "answerable"), _field(RIGHT.upper(), HIGH, "answerable")
+    assert right["confidence_rows"] == [(HIGH, 1)] and off["confidence_rows"] == [(HIGH, 1)]     # text: forgiving
+    numbers = lambda value: score_rl(json.dumps({"n": {"value": value, "confidence": HIGH}}), json.dumps({"n": 12.5}),
+                                     AnswerSpec("value", "confidence", "unit", None, None), {"n": "partial"}, damaged=["n"])
+    assert numbers("12.5")["parts"]["damaged"] < numbers(12.5)["parts"]["damaged"]
+
+
+@pytest.mark.parametrize("scale, raw, expected", [
+    ("level", "high", 0.9), ("level", "High", None), ("level", " high", None), ("level", 0.9, None),
+    ("percent", 90, 0.9), ("percent", 90.5, 0.905), ("percent", "90", None), ("percent", "90%", None),
+    ("percent", True, None), ("percent", 150, None), ("percent", -1, None), ("unit", 0.9, 0.9), ("unit", "0.9", None),
+    ("unit", 1.5, None)])
+def test_a_strict_confidence_is_exactly_what_the_prompt_asks_for(scale, raw, expected):
+    from train.examples.answer_format import confidence_value
+    spec = AnswerSpec("value", "confidence", scale, None, None)
+    assert confidence_value(raw, spec, strict=True) == pytest.approx(expected) if expected is not None \
+        else confidence_value(raw, spec, strict=True) is None
+
+
+def test_a_confidence_of_the_wrong_form_is_the_worst_brier_score():
+    assert _field(RIGHT, "90", "answerable")["parts"]["calibration"] == 0.0
+    assert _field(RIGHT, HIGH, "answerable")["parts"]["calibration"] > 0.9
+
+
+def test_a_rotation_of_the_wrong_form_is_missing():
+    assert r(out(rot=90), upright=90)["parts"]["rotation"] == 1.0
+    assert r(out(rot="90"), upright=90)["parts"]["rotation"] == 0.0
+    assert r(out(rot=True), upright=1)["parts"]["rotation"] == 0.0
+
+
+# ---- the reward's hyper-parameters are a config ---------------------------------------------------------------
+
+def test_the_default_config_is_the_old_constants():
+    from train.rl import reward
+    cfg = reward.RewardConfig()
+    assert (cfg.lam, cfg.blank, cfg.near_miss, cfg.type_factor) == (reward.LAMBDA, reward.BLANK, reward.NEAR_MISS, reward.TYPE_FACTOR)
+    assert cfg.weights == reward.WEIGHTS and cfg.flagged == reward.FLAGGED and cfg.unreadable == reward.UNREADABLE
+
+
+def test_the_shipped_yaml_equals_the_defaults(tmp_path):
+    from train.rl.reward import RewardConfig
+    assert RewardConfig.load("config/reward.yaml") == RewardConfig()
+    assert RewardConfig.load(None) == RewardConfig()
+
+
+def test_a_config_changes_the_reward_and_a_partial_weights_block_keeps_the_rest(tmp_path):
+    from train.rl.reward import RewardConfig
+    path = tmp_path / "r.yaml"
+    path.write_text("reward:\n  lam: 2.0\n  weights:\n    content: 1.0\n")
+    cfg = RewardConfig.load(path)
+    assert cfg.lam == 2.0 and cfg.weights["content"] == 1.0 and cfg.weights["schema"] == 0.1
+    answer, reference = json.dumps({"a": 9, "b": 2}), json.dumps({"a": 1, "b": 2})
+    base, harsh = score_rl(answer, reference, None)["parts"]["content"], score_rl(answer, reference, None, cfg=cfg)["parts"]["content"]
+    assert harsh < base                                              # a wrong value now costs 2, not 1
+
+
+@pytest.mark.parametrize("bad", [{"lamb": 1.0}, {"lam": -1}, {"type_factor": 2}, {"low_max": 0.9, "medium_max": 0.5},
+                                 {"rot_tol": 0}, {"weights": {"nope": 1}}, {"weights": {"content": 0, "damaged": 0, "calibration": 0,
+                                                                                         "schema": 0, "rotation": 0, "reason": 0}}])
+def test_a_bad_config_is_an_error_not_a_silent_default(bad):
+    from train.rl.reward import RewardConfig
+    with pytest.raises(ValueError):
+        RewardConfig.from_dict(bad)

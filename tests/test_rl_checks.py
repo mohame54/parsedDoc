@@ -209,3 +209,17 @@ def test_images_outside_the_decoded_sample_must_still_exist_and_not_be_empty(row
     assert rl_checks.check_data(data, path, 1536)[0].status == "fail"
     (path / data[0]["image"]).write_bytes(b"not a png")
     assert "2 of" in rl_checks.check_data(data, path, 1536)[0].detail
+
+
+def test_a_reference_value_must_have_the_json_type_its_schema_declares():
+    from train.rl.checks import type_problems
+    schema = {"type": "object", "properties": {
+        "n": {"type": ["number", "null"]}, "page": {"type": "integer"}, "s": {"type": ["string", "null"]},
+        "ok": {"type": ["boolean", "null"]}, "rows": {"type": "array", "items": {"type": "object", "properties": {
+            "price": {"type": "number"}}}}}}
+    good = {"n": 2.0, "page": 2, "s": "x", "ok": True, "rows": [{"price": 1.5}]}
+    assert type_problems(good, schema) == [] and type_problems({**good, "n": None, "s": None}, schema) == []
+    assert type_problems({**good, "n": 2}, schema)                          # an int in a number field
+    assert type_problems({**good, "page": 2.0}, schema)                     # a float in an integer field
+    assert type_problems({**good, "n": "2.0"}, schema) and type_problems({**good, "ok": 1}, schema)
+    assert type_problems({**good, "rows": [{"price": 3}]}, schema)

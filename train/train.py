@@ -122,6 +122,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--augment-p", type=float, default=0.0,
                    help="share of training examples that get degraded, 0-1 (0.2 = a fifth of them, the rest stay "
                         "clean). 0 turns it off.")
+    p.add_argument("--clean-data", action="store_true",
+                   help="train and validate on the files made by `python -m train.examples.clean` (SFT only: RL is "
+                        "meant to see imperfect data)")
     p.add_argument("--extended-p", type=float, default=0.0,
                    help="share of schema extractions written in the extended format (a confidence per field, "
                         "optionally a reason and the page rotation, varied key names); the rest keep the plain schema")
@@ -262,6 +265,7 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
             batch_tokens=args.batch_tokens, max_batch_size=args.max_batch_size, pad_multiple=args.pad_multiple,
             samples_per_document=args.samples_per_document, max_documents=args.max_documents, exclude_languages=args.exclude_languages,
             augment=args.augment, augment_p=args.augment_p, extended_p=args.extended_p, seed=args.seed,
+            clean=args.clean_data,
         )
         if args.augment != "off" and args.augment_p > 0:
             log.info("synthetic degradation (%s) on %.0f%% of the training examples; validation stays clean",
@@ -278,7 +282,7 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
                 transform=transform, batch_size=args.batch_size, num_workers=args.workers,
             pin_memory=torch.cuda.is_available(), persistent_workers=True,
                 batch_tokens=args.batch_tokens, max_batch_size=args.max_batch_size, pad_multiple=args.pad_multiple,
-                max_documents=args.val_max_documents, exclude_languages=args.exclude_languages,
+                max_documents=args.val_max_documents, exclude_languages=args.exclude_languages, clean=args.clean_data,
             )
             log.info("validation: %d batches from %s/val.jsonl, loss logged as val/loss", len(val_loader), args.root)
         elif args.eval:

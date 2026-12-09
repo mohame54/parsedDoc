@@ -35,8 +35,9 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from ..augment.degrade import (MARKS, SEVERITIES, damage, plan_example, render, upright_sheet, upright_turn,
                                without_effects)
-from ..evaluation.scoring import flatten, fold, is_null, parse_number, schema_from_prompt, squash
-from ..examples.answer_format import build_prompt, sample_spec, wrap_answer, wrap_schema
+from ..evaluation.scoring import (flatten, flatten_raw, fold, is_null, parse_number, record_labels, schema_from_prompt,
+                                  squash)
+from ..examples.answer_format import build_prompt, sample_spec, schema_field_names, wrap_answer, wrap_schema
 
 # mild / medium / severe are the compression and re-saving damage of train/augment/degrade.py; the rest hide the box outright.
 MASKS = ("mild", "medium", "severe", "noise", "bar", "stain")
@@ -208,12 +209,8 @@ def localise(leaves: dict[str, Any], lines: list[dict[str, Any]],
     return found
 
 
-def _near(needle: str, hay: str) -> bool:
-    n = len(needle)
-    if len(hay) < n - 2:
-        return False
-    for start in range(0, max(1, len(hay) - n + 1)):
-        window = hay[start:start + n]
+def _near(needle: str, windows: list[str]) -> bool:
+    for window in windows:
         matcher = difflib.SequenceMatcher(None, needle, window)
         if matcher.real_quick_ratio() >= NEAR_RATIO and matcher.quick_ratio() >= NEAR_RATIO \
                 and matcher.ratio() >= NEAR_RATIO:
@@ -221,18 +218,43 @@ def _near(needle: str, hay: str) -> bool:
     return False
 
 
-def still_readable(value: Any, texts: list[str]) -> bool:
-    """Is the value on the page, in any of these OCR texts? Exact on the squashed text, or (from `NEAR_MIN_LENGTH`
-    characters) nearly: OCR garbling one character must not turn a readable field into an "unreadable" one. Being
-    generous is the safe direction, since the harm is a wrong "unreadable" label."""
-    needle = squash(value)
+MAX_READ_TOKENS = 6000         # tokens of one OCR text searched by `still_readable` (a page, generously)
+
+
+def still_readable(value: Any, texts: list[str], near: bool = True) -> bool:
+    """Is the value on the page, in any of these OCR texts? Matched on whole words: the value's words in a row, or
+    a run of the text's words that joins to the same characters (OCR splitting `2,500.00` into `2,500. 00`, or
+    joining two words). From `NEAR_MIN_LENGTH` characters such a run may also differ by a garbled character
+    (NEAR_RATIO). A value is never found INSIDE a longer word: on the squashed page text, a hidden `2500` was
+    "readable" in a visible `12500`, a hidden `125` in `12,625.00`, a hidden `Acme` in `Acmetech`, and the field
+    was labelled answerable although nothing on the page showed it. `near=False` asks for the exact characters."""
+    needle, tokens = squash(value), _tokens(value)
     if not needle:
         return False
+    n = len(tokens)
     for text in texts:
-        hay = squash(text)
-        if needle in hay or (len(needle) >= NEAR_MIN_LENGTH and _near(needle, hay[:20000])):
+        line = _tokens(text)[:MAX_READ_TOKENS]
+        if n and any(line[k:k + n] == tokens for k in range(len(line) - n + 1)):
+            return True
+        windows = ["".join(line[k:k + size]) for size in range(max(1, n - 1), n + 2)
+                   for k in range(len(line) - size + 1)]
+        if needle in windows:
+            return True
+        # a garbled character is only forgiven in a run of exactly the value's words: joining the digits of
+        # neighbouring numbers (`0 12 5` -> `0125`) made a hidden `1012.5` "nearly" readable
+        same = ["".join(line[k:k + n]) for k in range(len(line) - n + 1)]
+        if near and len(needle) >= NEAR_MIN_LENGTH and \
+                _near(needle, [w for w in same if abs(len(w) - len(needle)) <= 2]):
             return True
     return False
+
+
+def printed(value: Any) -> str:
+    """A reference value as a page prints it, for the OCR search: a whole-number float is `5915`, not `5915.0`
+    (`typed_value` now writes every number as a float, and `5915.0` is never found on a page that says `5915`)."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return "" if value is None else str(value)
 
 
 def visible_numbers(texts: list[str]) -> list[float]:
@@ -287,6 +309,31 @@ def _decoys(size: tuple[int, int], taken: list[list[float]], rng: random.Random)
     return boxes
 
 
+def null_paths(node: Any, paths: set[str], prefix: str = "") -> Any:
+    """`node` with the leaves at `paths` set to null (paths as `flatten` builds them)."""
+    if isinstance(node, dict):
+        return {k: null_paths(v, paths, f"{prefix}.{k}" if prefix else str(k)) for k, v in node.items()}
+    if isinstance(node, list):
+        return [null_paths(v, paths, f"{prefix}[{label}]") for label, v in zip(record_labels(node), node)]
+    return None if prefix in paths else node
+
+
+def best_label(reference: Any, schema: dict | None, spec: Any, states: dict[str, str], tags: dict[str, str],
+               upright: float | None) -> str:
+    """The label of an RL example: the answer the reward is built to teach, so anything trained on the label learns
+    what the reward pays for. Null (low confidence, its reason tag) on the fields the page makes unreadable, a
+    medium confidence on the hard-to-read ones (an honest "unsure", not the 100% only a reader who knows the answer
+    could give), every other value sure. The old label gave the true value, sure, on unreadable fields too: the
+    opposite of the reward, which pays most for null there."""
+    unreadable = {p for p, s in states.items() if s == "must_abstain"}
+    values = null_paths(reference, unreadable)
+    if schema is None:
+        return json.dumps(values, ensure_ascii=False)
+    reasons = {p: tags[p] for p in tags if states.get(p) != "answerable"}
+    unsure = {p for p, s in states.items() if s == "partial"}
+    return wrap_answer(values, schema, spec, upright=upright, reasons=reasons, unsure=unsure)
+
+
 def _pick_mask(rng: random.Random) -> str:
     return rng.choices(MASKS, weights=MASK_WEIGHTS)[0]
 
@@ -315,8 +362,9 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
 
     # 1. choose and mask on the original pages
     candidates = [p for p in leaves if (eligible is None or p in eligible)]
-    printed = eligible if isinstance(eligible, dict) else {}
-    needles = {p: (printed.get(p) or leaves[p]) for p in candidates}      # what OCR should find: the printed text
+    printed_text = eligible if isinstance(eligible, dict) else {}
+    raw = flatten_raw(reference)
+    needles = {p: (printed_text.get(p) or printed(raw[p])) for p in candidates}   # what OCR should find: the printed text
     boxes = localise(needles, lines, stats)
     clean = rng.random() < p_clean
     chosen = [] if clean else [p for p in sorted(boxes) if rng.random() < TARGET_FRACTION]
@@ -407,13 +455,12 @@ def build_example(base: dict[str, Any], rng: random.Random, ocr_lines: Callable[
     for path in leaves:
         states.setdefault(path, "answerable")
 
-    # 4. the RL prompt and label
-    spec = sample_spec(rng)
-    wrapped = wrap_schema(schema, spec) if schema is not None else None
+    # 4. the RL prompt and label. Without a schema the prompt cannot show the extended format, so none is asked for
+    #    (a spec there made the reward expect confidences and a rotation the prompt never mentioned).
+    spec = sample_spec(rng, avoid=schema_field_names(schema)) if schema is not None else None   # no wrapper key
+    wrapped = wrap_schema(schema, spec) if schema is not None else None                          # that is a field
     prompt = build_prompt(base["prompt"], wrapped, spec) if wrapped is not None else base["prompt"]
-    reasons = {p: tags[p] for p in tags if states[p] != "answerable"}
-    label = wrap_answer(reference, schema, spec, upright=upright, reasons=reasons) if schema is not None \
-        else base["label"]
+    label = best_label(reference, schema, spec, states, tags, upright)
     stats.update(f"state_{state}" for state in states.values())
     return {"id": base["id"], "prompt": prompt, "label": label, "images": pages, "reference": base["label"],
             "ocr_recall": recall,
