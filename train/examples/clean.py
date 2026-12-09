@@ -17,45 +17,119 @@ import argparse
 import json
 import sys
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..evaluation.scoring import _number_readings, parse_decimal
 from ..rl.validate import DROP, sft_problems
+from .render import _JSON_TYPE, typed_value
+
+MIN_PAGE_CHARS = 30          # a record whose page text is shorter has none worth comparing the answer with
+FIELD_POLICIES = ("drop-field", "drop-record", "warn")
+
+
+def _is_english(language: Any) -> bool:
+    return not language or str(language).lower().startswith("en")
+
+
+def field_problems(record: dict) -> dict[int, tuple[str, str]]:
+    """{index of a field: (kind, detail)} for the extracted fields whose label would be wrong or unstable. The schema
+    and the answer are both built by `typed_value` from the same text, so they always agree, and the schema check cannot
+    see these; they are read from the source field instead:
+      type_fallback     declared number / boolean, but the text is not one, so the field is a number in one document
+                        and a string in the next (`12 kg`, `ten`, an id of 20 digits): the model cannot know which
+      number_misread    the text is a number written the other way, and `typed_value` reads another value
+                        (`12,5` -> 125.0, `1.234,50` -> 1.2345)
+      number_ambiguous  `12,345` / `12.345` in a document that is not English: 12345 or 12.345, the label guesses"""
+    out: dict[int, tuple[str, str]] = {}
+    for index, field in enumerate(record.get("fields") or []):
+        if field.get("status") != "extracted":
+            continue
+        kind, value = typed_value(field)
+        declared = _JSON_TYPE.get(field.get("data_type"), "string")
+        text = str(field.get("normalized_value") or field.get("raw_value") or "").strip()
+        if declared in ("number", "boolean") and kind == "string" and text:
+            out[index] = ("type_fallback", f"{field.get('name')}: declared {declared}, label is the text {text!r}")
+        elif kind == "number":
+            parsed = parse_decimal(text)
+            readings = _number_readings(text, parsed) if parsed is not None else []
+            if readings and Decimal(repr(value)) not in readings:
+                out[index] = ("number_misread", f"{field.get('name')}: {text!r} is labelled {value!r}")
+            elif len(set(readings)) > 1 and not _is_english(record.get("language")):
+                out[index] = ("number_ambiguous", f"{field.get('name')}: {text!r} is 12345 or 12.345 here")
+    return out
+
+
+def repair_record(record: dict, policy: str = "drop-field") -> tuple[dict | None, dict[int, tuple[str, str]]]:
+    """(record to use, its field problems). `drop-field`: the bad fields are taken out of the record, so nothing is
+    learned about them (a null would teach "absent" for something on the page); `drop-record`: the whole record is
+    left out (None); `warn`: counted only."""
+    bad = field_problems(record)
+    if not bad or policy == "warn":
+        return record, bad
+    if policy == "drop-record":
+        return None, bad
+    return dict(record, fields=[f for i, f in enumerate(record["fields"]) if i not in bad]), bad
+
+
+def page_text(record: dict) -> list[str] | None:
+    """The page text the record carries (None when it has none worth comparing an answer with)."""
+    texts = [t for t in (record.get("text") or []) if isinstance(t, str)]
+    return texts if sum(len(t) for t in texts) >= MIN_PAGE_CHARS else None
 
 
 def clean_records(records: list[dict], processor: Any, seeds: tuple[int, ...] = (0, 1, 2),
-                  count_tokens: Any = None, max_answer_tokens: int | None = None
-                  ) -> tuple[list[dict], list[dict], dict[str, Any]]:
-    """(kept, dropped, report). A record is dropped when any example it yields has a drop problem. The report counts
-    problems by kind and task, and keeps the first example of each kind for a look."""
+                  count_tokens: Any = None, max_answer_tokens: int | None = None, fields: str = "drop-field",
+                  page_check: bool = True) -> tuple[list[dict], list[dict], dict[str, Any]]:
+    """(kept, dropped, report). A record is dropped when any example it yields has a drop problem. Before that its
+    fields are checked (`field_problems`, handled as `fields` says: a kept record may come back without its bad
+    fields). With `page_check`, a record that carries its page text is also asked whether its answers are on that page
+    (`support_problems`): most values missing means the label is for another page or invented. The report counts
+    problems by kind and task, the removed fields by kind and source, and keeps the first of each kind."""
+    if fields not in FIELD_POLICIES:
+        raise ValueError(f"fields must be one of {FIELD_POLICIES}")
     kept, dropped = [], []
     counts: Counter = Counter()
+    field_counts: Counter = Counter()
     first: dict[str, dict[str, str]] = {}
-    for record in records:
-        bad = False
+    for original in records:
+        source = str(original.get("id", "")).split(":")[0]
+        record, bad = repair_record(original, fields)
+        for kind, detail in bad.values():
+            field_counts[(kind, source)] += 1
+            first.setdefault(kind, {"id": str(original.get("id")), "detail": detail})
+        if record is None:
+            dropped.append(original)
+            continue
         try:
             examples = [e for seed in seeds for e in processor.expand(record, seed=seed)]
         except Exception as error:                              # a record the processor cannot even read
             counts[("expand_failed", "-")] += 1
             first.setdefault("expand_failed", {"id": str(record.get("id")), "detail": repr(error)})
-            dropped.append(record)
+            dropped.append(original)
             continue
         if not examples:
             counts[("no_examples", "-")] += 1
             first.setdefault("no_examples", {"id": str(record.get("id")), "detail": "no enabled task applies"})
-            dropped.append(record)
+            dropped.append(original)
             continue
+        texts = page_text(record) if page_check else None
+        bad_record = False
         for example in examples:
-            for problem in sft_problems(example, count_tokens=count_tokens, max_answer_tokens=max_answer_tokens):
+            for problem in sft_problems(example, ocr_texts=texts, count_tokens=count_tokens,
+                                        max_answer_tokens=max_answer_tokens):
                 if problem.level != DROP:
                     continue
-                bad = True
+                bad_record = True
                 counts[(problem.kind, example.get("task", "?"))] += 1
                 first.setdefault(problem.kind, {"id": str(record.get("id")), "task": example.get("task", "?"),
                                                 "path": problem.path, "detail": problem.detail})
-        (dropped if bad else kept).append(record)
+        (dropped if bad_record else kept).append(original if bad_record else record)
     report = {"records": len(records), "kept": len(kept), "dropped": len(dropped),
               "problems": [{"kind": k, "task": t, "examples": n} for (k, t), n in counts.most_common()],
+              "fields_removed" if fields == "drop-field" else "fields_flagged":
+                  [{"kind": k, "source": src, "fields": n} for (k, src), n in field_counts.most_common()],
               "first": first}
     return kept, dropped, report
 
@@ -77,11 +151,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", default="structured")
     parser.add_argument("--descriptions", default=None)
     parser.add_argument("--seeds", type=int, default=3, help="how many example draws per record to check")
+    parser.add_argument("--fields", choices=FIELD_POLICIES, default="drop-field",
+                        help="a field whose label is unstable or misread (a number that fell back to text, `12,5` read "
+                             "as 125): take it out of the record (default), drop the whole record, or only report it")
+    parser.add_argument("--no-page-check", action="store_true",
+                        help="do not ask whether the answers are on the record's own page text")
     parser.add_argument("--report", type=Path, help="write the report (JSON) here; it is printed either way")
     args = parser.parse_args(argv)
     from ..processors import DatasetProcessor
     processor = DatasetProcessor(preset=args.preset, descriptions=args.descriptions)
-    reports = [clean_split(args.root, split, processor, seeds=tuple(range(args.seeds)))
+    reports = [clean_split(args.root, split, processor, seeds=tuple(range(args.seeds)), fields=args.fields,
+                          page_check=not args.no_page_check)
                for split in args.splits if (args.root / f"{split}.jsonl").exists()]
     text = json.dumps(reports, ensure_ascii=False, indent=2)
     if args.report:

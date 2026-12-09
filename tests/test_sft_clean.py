@@ -14,7 +14,7 @@ PROCESSOR = DatasetProcessor(preset="structured")
 def garbled():
     record = _record()
     record["id"] = "d:bad"
-    record["fields"][0].update(raw_value="1�0", normalized_value="1�0")
+    record["fields"][2].update(raw_value="AC\ufffdME", normalized_value="AC\ufffdME")   # the buyer, a string
     return record
 
 
@@ -48,3 +48,51 @@ def test_the_dataset_reads_the_clean_file_only_when_asked(tmp_path):
     assert len(raw.records) == 2 and len(clean.records) == 1
     (tmp_path / "train.clean.jsonl").unlink()
     assert len(DocumentDataset(tmp_path, "train", PROCESSOR, load_images=False, clean=True).records) == 2   # warns
+
+
+# ---- fields whose label is unstable or misread, and answers that are not on the page ---------------------------
+
+def with_total(value, language="en", **extra):
+    record = _record()
+    record.update(id="d:t", language=language, **extra)
+    record["fields"][0].update(raw_value=value, normalized_value=value)
+    return record
+
+
+@pytest.mark.parametrize("text, kind", [("12 kg", "type_fallback"), ("ten", "type_fallback"),
+                                        ("12345678901234567890", "type_fallback"), ("12,5", "number_misread"),
+                                        ("1.234,50", "number_misread")])
+def test_a_number_that_fell_back_to_text_or_was_misread_is_found(text, kind):
+    from train.examples.clean import field_problems
+    assert [k for k, _ in field_problems(with_total(text)).values()] == [kind]
+
+
+def test_a_well_formed_number_is_not_flagged_and_an_ambiguous_one_only_outside_english():
+    from train.examples.clean import field_problems
+    assert field_problems(with_total("1,234.50")) == {} and field_problems(with_total("10")) == {}
+    assert field_problems(with_total("12,345", language="en")) == {}
+    assert [k for k, _ in field_problems(with_total("12,345", language="it")).values()] == ["number_ambiguous"]
+
+
+def test_a_bad_field_is_taken_out_and_the_rest_of_the_record_is_kept():
+    kept, dropped, report = clean_records([with_total("12 kg")], PROCESSOR)
+    assert not dropped and [f["name"] for f in kept[0]["fields"]] == ["date", "buyer"]
+    assert report["fields_removed"] == [{"kind": "type_fallback", "source": "d", "fields": 1}]
+    assert "total" not in json.dumps([e["messages"][-1]["content"] for e in PROCESSOR.expand(kept[0], seed=0)
+                                      if e["task"] == "extract_to_schema"])
+
+
+def test_the_policies_drop_the_record_or_only_report():
+    kept, dropped, _ = clean_records([with_total("12 kg")], PROCESSOR, fields="drop-record")
+    assert dropped and not kept
+    kept, dropped, report = clean_records([with_total("12 kg")], PROCESSOR, fields="warn")
+    assert kept and kept[0]["fields"][0]["name"] == "total" and report["fields_flagged"]
+
+
+def test_answers_that_are_not_on_the_records_own_page_drop_it():
+    page = ["ACME & Co invoice. Total 10. Thank you for your business with us, see terms on the back of this page."]
+    assert clean_records([with_total("10", text=page)], PROCESSOR)[1] == []
+    other = ["Receipt from a different shop: bread, milk and eggs, paid in cash on the third of May, thank you."]
+    kept, dropped, report = clean_records([with_total("10", text=other)], PROCESSOR)
+    assert dropped and any(p["kind"] == "answer_not_on_page" for p in report["problems"])
+    assert clean_records([with_total("10", text=other)], PROCESSOR, page_check=False)[1] == []
