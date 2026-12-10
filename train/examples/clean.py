@@ -21,8 +21,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ..evaluation.scoring import _number_readings, parse_decimal
-from ..rl.validate import DROP, sft_problems
+from ..evaluation.scoring import YEAR_RANGE, _number_readings, parse_dates, parse_decimal
+from ..rl.data import squash
+from ..rl.validate import DROP, MIN_CHECKED, NOT_ON_PAGE_SHARE, sft_problems
 from .render import _JSON_TYPE, typed_value
 
 MIN_PAGE_CHARS = 30          # a record whose page text is shorter has none worth comparing the answer with
@@ -41,7 +42,8 @@ def field_problems(record: dict) -> dict[int, tuple[str, str]]:
                         and a string in the next (`12 kg`, `ten`, an id of 20 digits): the model cannot know which
       number_misread    the text is a number written the other way, and `typed_value` reads another value
                         (`12,5` -> 125.0, `1.234,50` -> 1.2345)
-      number_ambiguous  `12,345` / `12.345` in a document that is not English: 12345 or 12.345, the label guesses"""
+      number_ambiguous  `12,345` / `12.345` in a document that is not English: 12345 or 12.345, the label guesses
+      impossible_date   a date whose year cannot be (`21321121` reads as 2132): a mistyped label"""
     out: dict[int, tuple[str, str]] = {}
     for index, field in enumerate(record.get("fields") or []):
         if field.get("status") != "extracted":
@@ -49,7 +51,10 @@ def field_problems(record: dict) -> dict[int, tuple[str, str]]:
         kind, value = typed_value(field)
         declared = _JSON_TYPE.get(field.get("data_type"), "string")
         text = str(field.get("normalized_value") or field.get("raw_value") or "").strip()
-        if declared in ("number", "boolean") and kind == "string" and text:
+        year = next((y for y, _, _ in parse_dates(text)[:1]), None) if kind == "string" else None
+        if year is not None and not YEAR_RANGE[0] <= year <= YEAR_RANGE[1]:
+            out[index] = ("impossible_date", f"{field.get('name')}: {text!r} reads as year {year}")
+        elif declared in ("number", "boolean") and kind == "string" and text:
             out[index] = ("type_fallback", f"{field.get('name')}: declared {declared}, label is the text {text!r}")
         elif kind == "number":
             parsed = parse_decimal(text)
@@ -79,14 +84,38 @@ def page_text(record: dict) -> list[str] | None:
     return texts if sum(len(t) for t in texts) >= MIN_PAGE_CHARS else None
 
 
+def page_support(record: dict) -> str | None:
+    """Why the record's labels do not belong to its page, or None. Asked of what was transcribed (`raw_value`), not of
+    the generated answers: those also hold text no page prints (a chart's `key_insight`, `trend`) and rewritten values
+    (a number without its `R`, an ISO date). A value counts as there when its characters, or each of its words, occur
+    anywhere in the page text, so `24.99` in `24.99R` or `111` in `第111/152页` are found. Booleans (a ticked box) and
+    values under 3 characters (found by chance) are not asked. Much weaker than the RL check on purpose: it only has to
+    catch a label made for another page, or invented."""
+    texts = page_text(record)
+    if texts is None:
+        return None
+    page = squash("\n".join(texts))
+    checked = missing = 0
+    for field in record.get("fields") or []:
+        raw = str(field.get("raw_value") or "")
+        if field.get("status") != "extracted" or field.get("data_type") == "boolean" or len(squash(raw)) < 3:
+            continue
+        checked += 1
+        if squash(raw) not in page and not all(squash(word) in page for word in raw.split()):
+            missing += 1
+    if checked >= MIN_CHECKED and missing / checked >= NOT_ON_PAGE_SHARE:
+        return f"{missing} of {checked} values are not on the page: another page's label, or invented"
+    return None
+
+
 def clean_records(records: list[dict], processor: Any, seeds: tuple[int, ...] = (0, 1, 2),
                   count_tokens: Any = None, max_answer_tokens: int | None = None, fields: str = "drop-field",
                   page_check: bool = True) -> tuple[list[dict], list[dict], dict[str, Any]]:
     """(kept, dropped, report). A record is dropped when any example it yields has a drop problem. Before that its
     fields are checked (`field_problems`, handled as `fields` says: a kept record may come back without its bad
-    fields). With `page_check`, a record that carries its page text is also asked whether its answers are on that page
-    (`support_problems`): most values missing means the label is for another page or invented. The report counts
-    problems by kind and task, the removed fields by kind and source, and keeps the first of each kind."""
+    fields). With `page_check`, a record that carries its page text is also asked whether its transcribed values are on
+    that page (`page_support`): most of them missing means the label is for another page or invented. The report counts
+    problems by kind, task and source, the removed fields by kind and source, and keeps the first of each kind."""
     if fields not in FIELD_POLICIES:
         raise ValueError(f"fields must be one of {FIELD_POLICIES}")
     kept, dropped = [], []
@@ -105,29 +134,32 @@ def clean_records(records: list[dict], processor: Any, seeds: tuple[int, ...] = 
         try:
             examples = [e for seed in seeds for e in processor.expand(record, seed=seed)]
         except Exception as error:                              # a record the processor cannot even read
-            counts[("expand_failed", "-")] += 1
+            counts[("expand_failed", "-", source)] += 1
             first.setdefault("expand_failed", {"id": str(record.get("id")), "detail": repr(error)})
             dropped.append(original)
             continue
         if not examples:
-            counts[("no_examples", "-")] += 1
+            counts[("no_examples", "-", source)] += 1
             first.setdefault("no_examples", {"id": str(record.get("id")), "detail": "no enabled task applies"})
             dropped.append(original)
             continue
-        texts = page_text(record) if page_check else None
-        bad_record = False
+        unsupported = page_support(record) if page_check else None
+        if unsupported:
+            counts[("answer_not_on_page", "-", source)] += 1
+            first.setdefault("answer_not_on_page", {"id": str(record.get("id")), "detail": unsupported})
+        bad_record = bool(unsupported)
         for example in examples:
-            for problem in sft_problems(example, ocr_texts=texts, count_tokens=count_tokens,
+            for problem in sft_problems(example, count_tokens=count_tokens,
                                         max_answer_tokens=max_answer_tokens, lenient=bool(record.get("prebuilt"))):
                 if problem.level != DROP:
                     continue
                 bad_record = True
-                counts[(problem.kind, example.get("task", "?"))] += 1
+                counts[(problem.kind, example.get("task", "?"), source)] += 1
                 first.setdefault(problem.kind, {"id": str(record.get("id")), "task": example.get("task", "?"),
                                                 "path": problem.path, "detail": problem.detail})
         (dropped if bad_record else kept).append(original if bad_record else record)
     report = {"records": len(records), "kept": len(kept), "dropped": len(dropped),
-              "problems": [{"kind": k, "task": t, "examples": n} for (k, t), n in counts.most_common()],
+              "problems": [{"kind": k, "task": t, "source": src, "examples": n} for (k, t, src), n in counts.most_common()],
               "fields_removed" if fields == "drop-field" else "fields_flagged":
                   [{"kind": k, "source": src, "fields": n} for (k, src), n in field_counts.most_common()],
               "first": first}

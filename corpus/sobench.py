@@ -13,6 +13,8 @@ is derived from them.
   * the split is by IMAGE (a hash of its path): the same image is never in both train and val (`--val-share`, 0.18);
   * `repeat` (train only) gives each of the four domains (documents, charts, UI screens, natural images) about the same
     share of draws; `--balance off` turns it off, `--max-share` caps SO-Bench's share of the training records;
+  * `--own-repeat N` draws the export's OWN training records N times each, which lowers SO-Bench's share without
+    leaving any of it out (val is not touched);
   * appended to `<out>/train.jsonl` and `<out>/val.jsonl` AFTER `labeller.rebalance` (which moves whole families
     between splits); earlier `sobench:` records are replaced, so running it again is safe.
 
@@ -273,7 +275,7 @@ def download(repo: Path, raw_dir: Path, steps: list[tuple[str, str]] | None = No
 
 def build(labels: list[tuple[str, dict]], raw_dir: Path, out_dir: Path, *, val_share: float = VAL_SHARE,
           max_chars: int = MAX_CHARS, balance: bool = True, max_share: float | None = None,
-          limit: int | None = None, max_missing_share: float = 0.25) -> dict[str, Any]:
+          limit: int | None = None, max_missing_share: float = 0.25, own_repeat: int = 1) -> dict[str, Any]:
     """Converts the labels, appends the records to `out_dir/{train,val}.jsonl` and returns the report. Stops before
     writing anything when more than `max_missing_share` of the instances have no readable image (a download that
     failed): training on what is left would be a different, smaller dataset than the report says."""
@@ -292,7 +294,12 @@ def build(labels: list[tuple[str, dict]], raw_dir: Path, out_dir: Path, *, val_s
         raise RuntimeError(f"{missing} of {len(labels)} instances have no readable image (a download failed?): nothing "
                            f"was written. Other reasons left out: { {k: v for k, v in left_out.items() if 'image' not in k} }")
     existing = {split: _read_jsonl(out_dir / f"{split}.jsonl") for split in by_split}
-    own_train = sum(1 for r in existing["train"] if not str(r.get("id", "")).startswith(ID_PREFIX))
+    own = [r for r in existing["train"] if not str(r.get("id", "")).startswith(ID_PREFIX)]
+    for record in own:                      # set or removed every time, so a rerun with another value replaces it
+        record.pop("repeat", None)
+        if own_repeat > 1:
+            record["repeat"] = own_repeat
+    own_train = len(own)
     by_split["train"] = cap_share(by_split["train"], own_train, max_share)
     counts = Counter(r["meta"]["category"] for r in by_split["train"])
     repeats = domain_repeats(dict(counts)) if balance else {}
@@ -300,12 +307,11 @@ def build(labels: list[tuple[str, dict]], raw_dir: Path, out_dir: Path, *, val_s
         record["repeat"] = repeats.get(record["meta"]["category"], 1)
     for split, records in by_split.items():
         _write_jsonl(out_dir / f"{split}.jsonl", merge(existing[split], records))
+    draws = sum(r["repeat"] for r in by_split["train"])
     report = {"labels": len(labels), "left_out": dict(left_out),
               "train": dict(counts), "val": dict(Counter(r["meta"]["category"] for r in by_split["val"])),
-              "repeat": repeats, "own_train_records": own_train,
-              "sobench_share_of_train_draws": round(
-                  sum(r["repeat"] for r in by_split["train"]) /
-                  max(1, sum(r["repeat"] for r in by_split["train"]) + own_train), 3)}
+              "repeat": repeats, "own_train_records": own_train, "own_repeat": max(1, own_repeat),
+              "sobench_share_of_train_draws": round(draws / max(1, draws + own_train * max(1, own_repeat)), 3)}
     (out_dir / "sobench_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
 
@@ -323,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-chars", type=int, default=MAX_CHARS)
     parser.add_argument("--balance", choices=["on", "off"], default="on")
     parser.add_argument("--max-share", type=float, default=None, help="cap on SO-Bench's share of the training records")
+    parser.add_argument("--own-repeat", type=int, default=1, help="draw the export's own training records this many times")
     parser.add_argument("--limit", type=int, default=None, help="only the first N labels (a trial run)")
     args = parser.parse_args(argv)
     if not args.repo.is_dir():
@@ -336,7 +343,8 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as scratch:
         labels = read_labels(labels_dir(args.repo, Path(scratch)))
         report = build(labels, args.raw_dir, args.out, val_share=args.val_share, max_chars=args.max_chars,
-                       balance=args.balance == "on", max_share=args.max_share, limit=args.limit)
+                       balance=args.balance == "on", max_share=args.max_share, limit=args.limit,
+                       own_repeat=args.own_repeat)
     report["download"] = downloads
     (args.out / "sobench_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))

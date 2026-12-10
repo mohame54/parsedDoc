@@ -40,8 +40,10 @@ def _sections(fields: list[dict]) -> dict[str, list[dict]]:
 _NUMBER = re.compile(r"[-+]?(0|[1-9]\d*)(\.\d+)?")
 MAX_EXACT = 2 ** 53        # a float holds every whole number below this exactly; longer digit strings (ids) stay text
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-_TRUE = {"true", "yes", "y", "[x]", "x", "checked"}
-_FALSE = {"false", "no", "n", "[ ]", "unchecked"}
+# A checkbox transcribed as its bare glyph reads as ticked / empty. A glyph next to words (`Ja □`, `☒ Nein`) or a
+# letter / shape that may be either (`O`, `<>`) is not listed: what it means depends on the option the field names.
+_TRUE = {"true", "yes", "y", "[x]", "x", "checked", "☒", "☑", "✓", "✔", "√", "⊠"}
+_FALSE = {"false", "no", "n", "[ ]", "unchecked", "□", "☐", "( )", "()", "[]", "○", "◯"}
 
 
 def typed_value(field: dict) -> tuple[str, Any]:

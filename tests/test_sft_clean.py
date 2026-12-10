@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from train.examples.clean import clean_records, main
+from train.examples.clean import clean_records, field_problems, main, page_support
 from train.examples.dataset import DocumentDataset
 from train.processors import DatasetProcessor
 from tests.test_derive import _record
@@ -63,12 +63,10 @@ def with_total(value, language="en", **extra):
                                         ("12345678901234567890", "type_fallback"), ("12,5", "number_misread"),
                                         ("1.234,50", "number_misread")])
 def test_a_number_that_fell_back_to_text_or_was_misread_is_found(text, kind):
-    from train.examples.clean import field_problems
     assert [k for k, _ in field_problems(with_total(text)).values()] == [kind]
 
 
 def test_a_well_formed_number_is_not_flagged_and_an_ambiguous_one_only_outside_english():
-    from train.examples.clean import field_problems
     assert field_problems(with_total("1,234.50")) == {} and field_problems(with_total("10")) == {}
     assert field_problems(with_total("12,345", language="en")) == {}
     assert [k for k, _ in field_problems(with_total("12,345", language="it")).values()] == ["number_ambiguous"]
@@ -89,10 +87,48 @@ def test_the_policies_drop_the_record_or_only_report():
     assert kept and kept[0]["fields"][0]["name"] == "total" and report["fields_flagged"]
 
 
-def test_answers_that_are_not_on_the_records_own_page_drop_it():
-    page = ["ACME & Co invoice. Total 10. Thank you for your business with us, see terms on the back of this page."]
-    assert clean_records([with_total("10", text=page)], PROCESSOR)[1] == []
-    other = ["Receipt from a different shop: bread, milk and eggs, paid in cash on the third of May, thank you."]
-    kept, dropped, report = clean_records([with_total("10", text=other)], PROCESSOR)
-    assert dropped and any(p["kind"] == "answer_not_on_page" for p in report["problems"])
-    assert clean_records([with_total("10", text=other)], PROCESSOR, page_check=False)[1] == []
+def paged(page, *raws, **extra):
+    """A record whose fields were transcribed as `raws`, with `page` as its page text."""
+    record = _record()
+    base = record["fields"][2]                                                    # a string field
+    record.update(id="d:p", text=[page], fields=[dict(base, name=f"f{i}", raw_value=r, normalized_value=r)
+                                                 for i, r in enumerate(raws)], **extra)
+    return record
+
+
+PAGE = "DRESSFORLESS Table36 400147433820ASSTBLK 24.99R SalesTax9.000% Total $141.67 第111/152页 thank you"
+
+
+def test_values_glued_to_other_characters_are_on_the_page():
+    assert page_support(paged(PAGE, "24.99", "36", "111", "152", "9.000", "141.67")) is None
+
+
+def test_generated_text_in_the_answer_does_not_count_against_the_page():
+    record = paged(PAGE, "DRESSFORLESS", "$141.67", "24.99R")
+    record["figures"] = [{"type": "chart", "key_insight": "Sales rose steadily across every quarter shown",
+                          "trend": "increasing"}]
+    assert clean_records([record], PROCESSOR)[1] == []
+
+
+def test_fields_transcribed_from_another_page_drop_the_record():
+    record = paged(PAGE, "Bakery Rossi", "INV-2231", "18.40")
+    kept, dropped, report = clean_records([record], PROCESSOR)
+    assert dropped and not kept
+    assert report["problems"] == [{"kind": "answer_not_on_page", "task": "-", "source": "d", "examples": 1}]
+    assert clean_records([record], PROCESSOR, page_check=False)[1] == []
+
+
+def test_an_impossible_date_removes_only_its_field():
+    record = _record()
+    record["fields"][1].update(status="extracted", raw_value="21321121", normalized_value="")
+    assert [k for k, _ in field_problems(record).values()] == ["impossible_date"]
+    kept, dropped, _ = clean_records([record], PROCESSOR)
+    assert not dropped and [f["name"] for f in kept[0]["fields"]] == ["total", "buyer"]
+
+
+@pytest.mark.parametrize("glyph, flagged", [("☒", False), ("□", False), ("√", False), ("( )", False),
+                                            ("Ja □", True), ("☒ Nein", True), ("YES X NO", True), ("O", True)])
+def test_a_bare_checkbox_glyph_is_a_boolean_and_a_compound_one_is_not_guessed(glyph, flagged):
+    record = _record()
+    record["fields"][2].update(data_type="boolean", raw_value=glyph, normalized_value=glyph)
+    assert bool(field_problems(record)) is flagged

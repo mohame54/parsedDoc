@@ -119,6 +119,21 @@ def test_the_share_cap_keeps_sobench_below_it(tmp_path):
     assert sum(r["id"].startswith("sobench:") for r in rows) <= 10
 
 
+def test_own_records_are_repeated_in_train_only_and_a_rerun_replaces_the_value(tmp_path):
+    labels, raw = _many(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    for split in ("train", "val"):
+        (out / f"{split}.jsonl").write_text(json.dumps({"id": f"own:{split}", "images": []}) + "\n")
+    read = lambda split: [json.loads(l) for l in (out / f"{split}.jsonl").read_text().splitlines()]   # noqa: E731
+    once = sobench.build(labels, raw, out)
+    twice = sobench.build(labels, raw, out, own_repeat=2)
+    assert read("train")[0]["repeat"] == 2 and "repeat" not in read("val")[0]
+    assert twice["sobench_share_of_train_draws"] < once["sobench_share_of_train_draws"]
+    sobench.build(labels, raw, out)
+    assert "repeat" not in read("train")[0]
+
+
 # ---- the example ----------------------------------------------------------------------------------------------
 
 def test_the_intent_is_the_prompt_then_the_schema_and_the_answer_is_the_gold_json(tmp_path):

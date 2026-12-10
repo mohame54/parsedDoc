@@ -162,6 +162,8 @@ def test_number_and_checkbox_values_are_typed_to_match_the_schema():
     assert typed_value(f("number", "n/a")) == ("string", "n/a")
     assert typed_value(f("boolean", "[x]")) == ("boolean", True)
     assert typed_value(f("boolean", "[ ]")) == ("boolean", False)
+    assert typed_value(f("boolean", "☒")) == ("boolean", True) and typed_value(f("boolean", "□")) == ("boolean", False)
+    assert typed_value(f("boolean", "☒ Nein")) == ("string", "☒ Nein")
     assert typed_value(f("date", "2024-01-02")) == ("string", "2024-01-02")
     assert typed_value(f("number", "5", st="not_present")) == ("number", None)
 
