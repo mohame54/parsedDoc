@@ -117,7 +117,7 @@ class GenerationEvaluator:
         kwargs.update(input_ids=input_ids, attention_mask=attention)
         longest_answer = max(len(self.transform.tokenizer.encode(item["label"], add_special_tokens=False))
                              for item in chunk)
-        return kwargs, width, min(self.max_new_tokens, int(longest_answer * 1.25) + 16)
+        return kwargs, width, min(self.max_new_tokens, max(int(longest_answer * 1.25) + 16, 2 * longest_answer))
 
     @torch.no_grad()
     def generate(self, model, items: list[dict], budget: int | None = None) -> list[str]:
@@ -163,8 +163,8 @@ class GenerationEvaluator:
         share = self.items[dd.rank()::dd.world_size()]
         answers = self.generate(model, share) if share else []
         rows = []
-        for item, answer in zip(share, answers):
-            rows.append({"id": item["id"], "task": item["task"], "reference": item["label"], "prediction": answer,
+        for item, answer, cut in zip(share, answers, self.cut_off):
+            rows.append({"id": item["id"], "task": item["task"], "reference": item["label"], "prediction": answer, "cut_off": cut,
                          "prompt": item["prompt"], "images": item.get("image_paths", []),
                          "rotation": rotation_correct(answer, item["label"]),
                          **{k: v for k, v in score_example(answer, item["label"]).items() if k != "_answer"}})

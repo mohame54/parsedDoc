@@ -39,6 +39,11 @@ def extract_json(text: str, strict: bool = False) -> Any | None:
     return None
 
 
+def extract_text(text: str) -> str:
+    """The answer without its code fence."""
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+
+
 GAP = object()                 # a hole left in an aligned list where the model produced no matching item
 
 
@@ -241,6 +246,7 @@ def parse_dates(text: Any) -> list[tuple[int | None, int, int]]:
     s = re.sub(r"\b(mon|tue|wed|thu|fri|sat|sun|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)[a-z]*\.?,?\s*", "", s)
     s = re.sub(r"(?<=\d)(st|nd|rd|th|er|e)\b", "", s)
     s = re.sub(r"[,\s]+", " ", s.replace("\u2013", "-")).strip()
+    s = re.sub(r"(?<=\d)\s*([/-])\s*(?=\d)", r"\1", s)              # `7/ 9/ 84` as OCR'd forms spell it
     out: list[tuple[int | None, int, int]] = []
 
     def add(year, month, day):
@@ -371,6 +377,42 @@ def soft_f1(predicted: dict[str, str], reference: dict[str, str]) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+def edit_distance(a: str, b: str) -> int:
+    """Levenshtein distance (insertions, deletions, substitutions), bit-parallel (Hyyro): fast also for answers of
+    thousands of characters, where the textbook table would take seconds."""
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    masks: dict[str, int] = {}
+    for index, char in enumerate(b):
+        masks[char] = masks.get(char, 0) | (1 << index)
+    width = len(b)
+    full, last = (1 << width) - 1, 1 << (width - 1)
+    plus, minus, distance = full, 0, width
+    for char in a:
+        eq = masks.get(char, 0)
+        xv = eq | minus
+        xh = ((((eq & plus) + plus) & full) ^ plus) | eq
+        ph = (minus | ~(xh | plus)) & full
+        mh = plus & xh
+        distance += 1 if ph & last else -1 if mh & last else 0
+        ph = ((ph << 1) | 1) & full
+        mh = (mh << 1) & full
+        plus = (mh | ~(xv | ph)) & full
+        minus = ph & xv
+    return distance
+
+
+def edit_similarity(prediction: str, reference: str) -> float:
+    """1 - edit distance / the longer length, on the text without spaces and case (indentation is not an error): how
+    much of the reference is already there. An answer that lacks only the closing `}` is about 0.99; one that stops
+    half way, about 0.5. Used for a JSON answer that does not parse, which then still earns what it wrote."""
+    a, b = re.sub(r"\s+", "", prediction).casefold(), re.sub(r"\s+", "", reference).casefold()
+    longest = max(len(a), len(b))
+    return 1.0 if not longest else round(1 - edit_distance(a, b) / longest, 4)
+
+
 def score_example(prediction: str, reference: str) -> dict[str, Any]:
     """Metrics of one answer. `kind` says how it was judged; `score` is the number to average. For JSON `score` is
     the tolerant `value_f1` (spacing, punctuation and one-character slips forgiven); `strict_f1` is the exact one."""
@@ -378,6 +420,10 @@ def score_example(prediction: str, reference: str) -> dict[str, Any]:
     if ref_json is not None:
         pred_json = extract_json(prediction)
         valid = pred_json is not None
+        if not valid:                           # cut off or malformed: no field can be read, so score how much text is right
+            similarity = edit_similarity(extract_text(prediction), reference)
+            return {"kind": "json", "json_valid": False, "path_f1": 0.0, "value_f1": 0.0, "strict_f1": 0.0, "_answer": None,
+                    "hallucination": 0.0, "similarity": similarity, "scored_by": "edit_distance", "score": similarity}
         ref_pairs = flatten(ref_json)
         pred_pairs = _match_values(flatten(align(pred_json, ref_json)), ref_pairs) if valid else {}
         strict = _f1({(k, _strict_key(v)) for k, v in pred_pairs.items()},

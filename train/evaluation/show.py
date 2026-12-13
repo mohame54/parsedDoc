@@ -16,18 +16,22 @@ import io
 import json
 from pathlib import Path
 
-from .scoring import extract_json, flatten
+from .scoring import _match_values, align, extract_json, flatten, value_credit
 
 
 def differences(prediction: str, reference: str, limit: int = 12) -> list[str]:
-    """Plain-language list of what the answer got wrong, for JSON answers."""
+    """Plain-language list of what the answer got wrong, for JSON answers: every value that did not earn full credit
+    with the credit it did earn (the same rules as the score: `7/ 9/ 84` is `1984-07-09`, so it is not listed)."""
     ref, pred = extract_json(reference), extract_json(prediction)
     if ref is None:
         return []
     if pred is None:
-        return ["the answer is not valid JSON"]
-    want, got = flatten(ref), flatten(pred)
-    out = [f"{path}: expected {want[path]!r}, got {got[path]!r}" for path in want if path in got and got[path] != want[path]]
+        return ["the answer is not valid JSON (cut off or malformed): scored by its edit distance to the reference"]
+    want, got = flatten(ref), _match_values(flatten(align(pred, ref)), flatten(ref))
+    out = []
+    for path in want:
+        if path in got and (credit := value_credit(got[path], want[path])) < 1:
+            out.append(f"{path}: expected {want[path]!r}, got {got[path]!r} (credit {credit:.2f})")
     out += [f"{path}: missing (expected {want[path]!r})" for path in want if path not in got]
     out += [f"{path}: not in the reference (got {got[path]!r})" for path in got if path not in want]
     return out[:limit] + ([f"... and {len(out) - limit} more"] if len(out) > limit else [])
@@ -75,6 +79,16 @@ def render_text(rows: list[dict]) -> str:
     return "\n".join(parts)
 
 
+def badges(row: dict) -> str:
+    """Small labels for a card: the answer was cut off at the token budget, or was not valid JSON (scored by edit distance)."""
+    out = []
+    if row.get("cut_off"):
+        out.append("cut off (token budget)")
+    if row.get("scored_by") == "edit_distance":
+        out.append(f"invalid JSON, scored by edit distance ({row.get('similarity', row.get('score', 0)):.2f})")
+    return "".join(f' <span class="badge">{html.escape(text)}</span>' for text in out)
+
+
 def render_html(rows: list[dict], root: Path | None) -> str:
     cards = []
     for r in rows:
@@ -85,7 +99,7 @@ def render_html(rows: list[dict], root: Path | None) -> str:
         diffs = differences(r["prediction"], r["reference"])
         score = r.get("score", 0) or 0
         cards.append(f"""<section class="card">
-<h2>{html.escape(r['task'])} <span class="id">{html.escape(r['id'])}</span> <span class="score {'ok' if score >= .8 else 'mid' if score >= .4 else 'bad'}">{score:.2f}</span></h2>
+<h2>{html.escape(r['task'])} <span class="id">{html.escape(r['id'])}</span>{badges(r)} <span class="score {'ok' if score >= .8 else 'mid' if score >= .4 else 'bad'}">{score:.2f}</span></h2>
 <div class="grid"><div class="page">{images or '<p class="muted">page image not found (give --root)</p>'}</div>
 <div><h3>Request</h3><pre>{html.escape(r.get('prompt', '(not stored in this file)'))}</pre></div>
 <div><h3>Reference</h3><pre>{html.escape(pretty(r['reference']))}</pre></div>
@@ -99,7 +113,7 @@ def render_html(rows: list[dict], root: Path | None) -> str:
 body{{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;margin:0;padding:16px}}
 .card{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin:0 auto 18px;max-width:1500px}}
 h2{{font-size:16px;margin:0 0 10px}}h3{{font-size:13px;margin:0 0 6px}}.id,.muted{{color:#888;font-weight:400;font-size:12px}}
-.score{{float:right;font-weight:700}}.ok{{color:var(--ok)}}.mid{{color:var(--mid)}}.bad{{color:var(--bad)}}
+.badge{{background:var(--line);border-radius:6px;padding:1px 7px;font-size:11px;font-weight:600;margin-left:6px}}.score{{float:right;font-weight:700}}.ok{{color:var(--ok)}}.mid{{color:var(--mid)}}.bad{{color:var(--bad)}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}}
 img{{max-width:100%;border:1px solid var(--line);border-radius:6px;margin-bottom:6px}}
 pre{{white-space:pre-wrap;word-break:break-word;margin:0;font:12px/1.4 ui-monospace,monospace;max-height:520px;overflow:auto}}

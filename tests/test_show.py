@@ -14,7 +14,7 @@ def _row(**kw):
 def test_differences_name_wrong_missing_and_extra():
     out = differences(_row()["prediction"], _row()["reference"])
     assert any("b: expected '2', got '9'" in d for d in out) and any(d.startswith("c: not in the reference") for d in out)
-    assert differences("not json", _row()["reference"]) == ["the answer is not valid JSON"]
+    assert "not valid JSON" in differences("not json", _row()["reference"])[0]
     assert differences("x", "plain text") == []
 
 
@@ -30,3 +30,17 @@ def test_renders_text_and_html_with_and_without_images(tmp_path):
     assert load(path, task="ocr")[0]["id"] == "o" and load(path, worst_first=True, limit=1)
     old = {k: v for k, v in _row().items() if k not in ("prompt", "images")}
     assert "not stored" in render_text([old])
+
+
+def test_a_value_that_means_the_same_is_not_listed_and_a_partial_one_shows_its_credit():
+    ref = '{"date": "1984-07-09", "name": "Fran Brock", "total": "10"}'
+    pred = '{"date": "7/ 9/ 84", "name": "Fran Brook", "total": "99"}'
+    out = differences(pred, ref)
+    assert not any(d.startswith("date") for d in out)
+    assert any("name" in d and "credit 0." in d for d in out) and any(d.startswith("total") and "credit 0.00" in d for d in out)
+
+
+def test_the_card_says_when_an_answer_was_cut_off_or_scored_by_edit_distance():
+    from train.evaluation.show import badges
+    text = badges({"cut_off": True, "scored_by": "edit_distance", "similarity": 0.42})
+    assert "cut off" in text and "edit distance (0.42)" in text and badges({"cut_off": False}) == ""

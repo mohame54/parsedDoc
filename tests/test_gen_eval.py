@@ -29,7 +29,7 @@ def test_json_answers_score_by_value_and_by_structure():
     wrong_value = score_example(json.dumps({"vendor": "ACME", "total": "99", "date": "2020-01-02"}), ref)
     assert wrong_value["path_f1"] == 1.0 and 0 < wrong_value["value_f1"] < 1          # right structure, one wrong value
     broken = score_example('{"vendor": "ACME", "total"', ref)
-    assert broken["json_valid"] is False and broken["score"] == 0.0
+    assert broken["json_valid"] is False and 0.0 < broken["score"] < 1.0           # cut off: it earns the share it wrote
     assert score_example("```json\n" + ref + "\n```", ref)["score"] == 1.0           # a code fence is not an error
 
 
@@ -288,3 +288,32 @@ def test_the_command_passes_the_language_filter_and_loads_the_adapter_chain(monk
     gen_eval.main(["--config", "config/train_a100.yaml", "--checkpoint", "c.pt", "--out-dir", str(tmp_path),
                    "--precision", "fp32"])
     assert seen["checkpoint"] == "c.pt" and seen["exclude_languages"] == ["de"]
+
+
+def test_an_answer_missing_only_its_closing_brace_scores_almost_fully_and_a_half_answer_about_half():
+    from train.evaluation.scoring import edit_distance, edit_similarity
+    ref = json.dumps({"vendor": "ACME Corporation", "total": "10.00", "date": "2020-01-02", "city": "Berlin"}, indent=2)
+    nearly = score_example(ref.rstrip()[:-1], ref)
+    assert nearly["json_valid"] is False and nearly["scored_by"] == "edit_distance" and nearly["score"] > 0.95
+    half = score_example(ref[: len(ref) // 2], ref)
+    assert half["json_valid"] is False and 0.4 < half["score"] < 0.6
+    assert score_example("", ref)["score"] == 0.0 and score_example("not json at all", ref)["score"] < 0.2
+    assert edit_distance("kitten", "sitting") == 3 and edit_distance("", "abc") == 3 and edit_similarity("a b", "AB") == 1.0
+
+
+def test_an_invalid_answer_earns_no_reward_even_though_it_has_a_score():
+    ref = json.dumps({"vendor": "ACME", "total": "10.00"})
+    assert score_example(ref[:-1], ref)["score"] > 0.9 and reward(ref[:-1], ref) == 0.0
+
+
+def test_a_date_with_spaces_inside_is_the_same_date():
+    assert value_credit("7/ 9/ 84", "1984-07-09") == 1.0 and value_credit("17 - 08 - 88", "1988-08-17") == 1.0
+    assert value_credit("7/ 9/ 84", "1984-07-10") == 0.0
+
+
+def test_the_rows_say_whether_the_answer_was_cut_off(tmp_path):
+    evaluator = _evaluator(tmp_path)
+    wrapper = FakeWrapper()
+    evaluator.run(wrapper, step=1)
+    rows = [json.loads(line) for line in (evaluator.out_dir / "generations_step_0000001.jsonl").read_text().splitlines()]
+    assert rows and all(row["cut_off"] is False for row in rows)
