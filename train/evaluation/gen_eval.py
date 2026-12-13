@@ -48,6 +48,18 @@ log = logging.getLogger("train.gen")
 
 
 
+def source_of(example_id: str) -> str:
+    """`sobench:abc#extract_to_schema0` -> `sobench` (the dataset the record comes from)."""
+    return str(example_id).split(":", 1)[0]
+
+
+def by_source_rows(rows: list[dict]) -> dict[str, list[dict]]:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        groups[row.get("source") or source_of(row["id"])].append(row)
+    return groups
+
+
 class GenerationEvaluator:
     """Generates answers for a fixed set of validation examples and scores them.
 
@@ -58,8 +70,10 @@ class GenerationEvaluator:
                  split: str = "val", samples_per_task: int = 2, max_new_tokens: int = 2048, batch_size: int = 4,
                  max_documents: int | None = None, precision: str = "auto", out_dir: str | Path | None = None,
                  draws_per_document: int = 6, preset: str = "structured",
-                 exclude_languages: list[str] | None = None, degrade: str | None = None):
-        """degrade: None for the plain check; "clean" or a `real` scenario to put every page through it, with schema
+                 exclude_languages: list[str] | None = None, degrade: str | None = None, by_source: bool = False):
+        """by_source: take `samples_per_task` examples per (task, source) instead of per task, so that every dataset (SO-Bench
+        included) is in the check and not only the first ones in the file.
+        degrade: None for the plain check; "clean" or a `real` scenario to put every page through it, with schema
         extractions in the extended format so that the page rotation is asked."""
         from ..examples.dataset import DocumentDataset
         from ..processors import DatasetProcessor
@@ -72,22 +86,23 @@ class GenerationEvaluator:
                                   fits=transform.fits, exclude_languages=exclude_languages,
                                   augment="off" if degrade in (None, "clean") else f"real:{degrade}",
                                   augment_p=1.0 if degrade else 0.0, extended_p=1.0 if degrade else 0.0)
-        taken: dict[str, int] = defaultdict(int)
+        taken: dict[Any, int] = defaultdict(int)
         self.skipped_long = 0
         self.items: list[dict] = []
         for index in range(len(dataset)):
             item = dataset[index]
-            if taken[item["task"]] >= samples_per_task:
+            key = (item["task"], source_of(item["id"])) if by_source else item["task"]
+            if taken[key] >= samples_per_task:
                 continue
             if len(transform.tokenizer.encode(item["label"], add_special_tokens=False)) + 16 > max_new_tokens:
                 self.skipped_long += 1                       # the reference is longer than the room to generate
                 continue
-            taken[item["task"]] += 1
+            taken[key] += 1
             self.items.append(item)
         # similar lengths together: a batch ends when its longest answer does
         self.items.sort(key=lambda it: len(it["label"]))
         log.info("generation check: %d examples (%s), %d skipped as longer than %d new tokens",
-                 len(self.items), ", ".join(f"{t}:{n}" for t, n in sorted(taken.items())), self.skipped_long,
+                 len(self.items), ", ".join(f"{t}:{n}" for t, n in sorted(taken.items(), key=str)), self.skipped_long,
                  max_new_tokens)
 
     @classmethod
@@ -164,7 +179,7 @@ class GenerationEvaluator:
         answers = self.generate(model, share) if share else []
         rows = []
         for item, answer, cut in zip(share, answers, self.cut_off):
-            rows.append({"id": item["id"], "task": item["task"], "reference": item["label"], "prediction": answer, "cut_off": cut,
+            rows.append({"id": item["id"], "task": item["task"], "reference": item["label"], "prediction": answer, "cut_off": cut, "source": source_of(item["id"]),
                          "prompt": item["prompt"], "images": item.get("image_paths", []),
                          "rotation": rotation_correct(answer, item["label"]),
                          **{k: v for k, v in score_example(answer, item["label"]).items() if k != "_answer"}})
@@ -173,6 +188,8 @@ class GenerationEvaluator:
             torch_dist.all_gather_object(gathered, rows)
             rows = [row for part in gathered for row in part]
         summary = summarise(rows)
+        summary["per_source"] = {name: {"n": len(part), "score": sub["score"], "json_valid": sub["json_valid"]}
+                                 for name, part in sorted(by_source_rows(rows).items()) for sub in [summarise(part)]}
         if dd.is_main():
             if self.out_dir is not None:
                 self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -220,6 +237,8 @@ def main(argv: list[str] | None = None) -> None:
     own.add_argument("--max-new-tokens", type=int, default=2048)
     own.add_argument("--gen-batch-size", type=int, default=4)
     own.add_argument("--split", default="val")
+    own.add_argument("--by-source", action="store_true",
+                     help="samples-per-task examples for every (task, source), so SO-Bench and every other dataset is in the report")
     own.add_argument("--degrade", choices=["clean", "phone", "scan", "fax", "messaging", "screen", "turned"],
                      help="put every page through one scenario (train/augment/degrade.py) and score rotation too")
     known, rest = own.parse_known_args(argv)
@@ -254,7 +273,7 @@ def main(argv: list[str] | None = None) -> None:
         samples_per_task=known.samples_per_task, max_new_tokens=known.max_new_tokens,
         batch_size=known.gen_batch_size, preset=args.preset, max_documents=args.val_max_documents, precision=args.precision,
         exclude_languages=args.exclude_languages,
-        degrade=known.degrade,
+        degrade=known.degrade, by_source=known.by_source,
         out_dir=Path(args.out_dir) / (("generations_base" if known.no_adapter else "generations")
                                       + (f"_{known.degrade}" if known.degrade else "")))
     summary = evaluator.run(model, step)
