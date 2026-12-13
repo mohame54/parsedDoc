@@ -29,14 +29,14 @@ model:
 
 lora:
   enabled: true
-  r: 64                        # smaller than the earlier 128: ~1100 documents overfit quickly
+  r: 128                        # smaller than the earlier 128: ~1100 documents overfit quickly
   alpha: 128
   dropout: 0.1
   target_modules: null         # null = the language model's attention and MLP projections; or a regex / list of names
 
 data:
   root: data/export/clean      # the cleaned export (python -m labeller.clean <unverified> <clean>)
-  preset: visual               # figure, checkbox, stamp and signature tasks upweighted (train/processors/mixture.py)
+  preset: structured           # schema extraction first: extract, extract_to_schema, propose_schema (train/processors/mixture.py)
   descriptions: null           # JSON from `labeller describe-collect`; null = template descriptions
   max_length: 8192             # longest sample in tokens, image included; longer ones are left out
   merge_pages: null            # vertical | horizontal | grid; null = the model's default
@@ -50,8 +50,8 @@ data:
   extended_p: 0.5              # share of schema extractions in the extended format (confidence, reason, rotation)
 
 batching:
-  batch_tokens: 24576         # padded tokens per micro-batch; with grad_checkpointing this is ~20-30 GB on an 80 GB card, so raise it after the probe
-  max_batch_size: 32           # most samples in one bucketed batch
+  batch_tokens: 36864         # padded tokens per micro-batch (1.5 x 24576, which peaked at 54 GB of the 80 GB card)
+  max_batch_size: 48           # most samples in one bucketed batch
   pad_multiple: 64
   batch_size: 2                # used only when batch_tokens is null
   pad_to_max: false            # pad every sample to max_length (wasteful; not with batch_tokens)
@@ -72,8 +72,8 @@ training:
   strategy: single             # one A100 80GB, no torchrun needed
   seed: 0                      # new weights, dropout, shuffling, augmentation: the same seed repeats the run
   deterministic: false         # true: repeatable GPU operations too, slower
-  epochs: 4                    # the 10-epoch run had its best validation loss around epoch 2: pick the best checkpoint, not the last
-  grad_accum: 4                # samples per step = grad_accum x samples per micro-batch (about 4 at 16k tokens): check the log, aim for ~64
+  epochs: 2                    # the 10-epoch run had its best validation loss around epoch 2
+  grad_accum: 3                # samples per step = grad_accum x samples per micro-batch (about 20): ~60, aim for ~64
   precision: bf16              # A100 supports bf16: no loss scaler, no fp16 overflow
   compile: false               # varying batch shapes make it recompile; leave off with bucketing
   max_steps: 0                 # stop after this many optimizer steps; 0 = run all epochs

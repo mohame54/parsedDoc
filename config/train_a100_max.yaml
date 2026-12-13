@@ -32,7 +32,7 @@ model:
 lora:
   enabled: true
   r: 128
-  alpha: 256
+  alpha: 128
   dropout: 0.05
   target_modules: null         # null = the language model's attention and MLP projections; or a regex / list of names
 
