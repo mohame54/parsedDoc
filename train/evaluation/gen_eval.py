@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> None:
     from ..training import distributed as dd
     from ..training.model import DeepSeekOCR, parse_targets
     from ..processors import batch_adapter_for
-    from ..train import build_transform, parse_args, weights_dtype
+    from ..train import build_transform, parse_args
 
     own = argparse.ArgumentParser(add_help=False)
     own.add_argument("--checkpoint", help="a .pt checkpoint or hf://user/repo/last/training_state.pt")
@@ -258,9 +258,11 @@ def main(argv: list[str] | None = None) -> None:
     device = dd.init_distributed()
     dtype, _ = dd.resolve_precision(args.precision, device)
     transform = build_transform(args)
-    log.info("loading %s (%s)", args.model_id, str(weights_dtype(args, dtype)).removeprefix("torch."))
+    # nothing trains here, so the weights load in the compute dtype (6.8 GB), not the fp32 a `train_vision` config asks for
+    # for training (13.6 GB: it does not leave room to generate on a 16 GB card)
+    log.info("loading %s (%s)", args.model_id, str(dtype).removeprefix("torch."))
     model = DeepSeekOCR.from_pretrained(args.model_id, lang_trained=False, vision_trained=False,
-                                        dtype=weights_dtype(args, dtype), device_map={"": str(device)})
+                                        dtype=dtype, device_map={"": str(device)})
     step = 0
     if not known.no_adapter:
         # the config's LoRA shape is only for old checkpoints that do not record their own
