@@ -132,3 +132,25 @@ def test_a_bare_checkbox_glyph_is_a_boolean_and_a_compound_one_is_not_guessed(gl
     record = _record()
     record["fields"][2].update(data_type="boolean", raw_value=glyph, normalized_value=glyph)
     assert bool(field_problems(record)) is flagged
+
+
+def with_field(name, value, data_type="string"):
+    record = _record()
+    record.update(id="d:f", language="en")
+    record["fields"][2].update(name=name, raw_value=value, normalized_value=value, data_type=data_type)
+    return record
+
+
+@pytest.mark.parametrize("name, value, kind", [("cartons", '"', "no_content"), ("signature_mark", "-", "no_content"),
+                                               ("adresse_electronique", "Colin", "wrong_kind"),
+                                               ("email", "In den Ziegelwiesen 9", "wrong_kind"),
+                                               ("autre_courriel", "non", "wrong_kind")])
+def test_a_stray_mark_or_a_value_that_belongs_to_another_field_is_found(name, value, kind):
+    assert [k for k, _ in field_problems(with_field(name, value)).values()] == [kind]
+
+
+@pytest.mark.parametrize("name, value, data_type", [("quantity_1", "1", "number"), ("grade", "9", "string"),
+                                                    ("email", "anna@example.org", "string"),
+                                                    ("name", "Anna", "string"), ("tick", "\u2611", "boolean")])
+def test_a_short_but_real_value_and_a_ticked_box_are_kept(name, value, data_type):
+    assert field_problems(with_field(name, value, data_type)) == {}

@@ -30,7 +30,7 @@ def differences(prediction: str, reference: str, limit: int = 12) -> list[str]:
     want, got = flatten(ref), _match_values(flatten(align(pred, ref)), flatten(ref))
     out = []
     for path in want:
-        if path in got and (credit := value_credit(got[path], want[path])) < 1:
+        if path in got and (credit := value_credit(got[path], want[path], typed=True)) < 1:
             out.append(f"{path}: expected {want[path]!r}, got {got[path]!r} (credit {credit:.2f})")
     out += [f"{path}: missing (expected {want[path]!r})" for path in want if path not in got]
     out += [f"{path}: not in the reference (got {got[path]!r})" for path in got if path not in want]
@@ -80,9 +80,11 @@ def render_text(rows: list[dict]) -> str:
 
 
 def badges(row: dict) -> str:
-    """Small labels for a card: the answer was cut off at the token budget, or was not valid JSON (scored by edit distance)."""
+    """Small labels for a card: the answer was stuck repeating itself, was cut off at the token budget, or was not valid JSON (scored by edit distance)."""
     out = []
-    if row.get("cut_off"):
+    if row.get("looped"):
+        out.append("repeating itself (stopped)")
+    elif row.get("cut_off"):
         out.append("cut off (token budget)")
     if row.get("scored_by") == "edit_distance":
         out.append(f"invalid JSON, scored by edit distance ({row.get('similarity', row.get('score', 0)):.2f})")

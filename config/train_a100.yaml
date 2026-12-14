@@ -87,6 +87,7 @@ training:
   gen_batch_size: 4
   grad_checkpointing: true     # much less memory with the vision tower trained, but about 1.8x slower on the 80 GB card
   chunked_loss: true           # loss over the supervised positions only, in chunks: far less memory on long batches
+  end_weight: 3.0              # the last 4 tokens of every answer (closing brackets, end-of-text) count 3x: finish the JSON and stop (1 = off); a starting value
 
 checkpoints:
   out_dir: /checkpoints/sft    # the Modal checkpoint volume (change for a local run)

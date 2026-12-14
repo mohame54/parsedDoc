@@ -7,7 +7,7 @@ import yaml
 from PIL import Image
 
 from train.examples.dataset import DocumentDataset
-from train.examples.derive import TASKS, derive
+from train.examples.derive import PROMPTS, TASKS, derive, normalise_chart_answer
 from train.processors import DatasetProcessor
 from train.examples.render import render_schema, serialise, values
 
@@ -31,7 +31,7 @@ def _record():
 def test_every_task_is_derived_and_deterministic():
     a = derive(_record(), random.Random(1))
     assert a == derive(_record(), random.Random(1))
-    figure_tasks = {"figure", "chart_qa", "chart_trend", "table_qa"}      # need figures or chart questions in the record
+    figure_tasks = {"figure", "chart_qa", "chart_trend", "chart_compute", "table_qa"}      # need figures or chart questions in the record
     assert {e["task"] for e in a} == set(TASKS) - figure_tasks
     table = next(e for e in a if e["task"] == "table")
     assert table["messages"][-1]["content"].splitlines()[2] == "| x | y |"
@@ -249,3 +249,76 @@ def test_figure_and_chart_tasks_answers_come_from_the_data_and_validate_against_
     assert Draft202012Validator(EXTRACT_SCHEMA).iter_errors(extract) is not None
     assert list(Draft202012Validator(EXTRACT_SCHEMA).iter_errors(extract)) == []
     assert len(extract["figures"]) == 2
+
+
+def test_classify_is_not_a_task():
+    from train.processors.mixture import PRESETS
+    assert "classify" not in TASKS and "classify" not in PROMPTS
+    assert all("classify" not in weights for weights in PRESETS.values())
+
+
+@pytest.mark.parametrize("question, answer, expected", [
+    ("What percent feels that we should rely on it?", "0.57", "57"),      # a percentage is on the 0-100 scale
+    ("What percent say yes?", "57%", "57"), ("What is the sum?", "390.0", "390"),
+    ("What is the ratio of A to B?", "1.634722222", "1.63"), ("What is the average?", "20.50", "20.5"),
+    ("What's the highest value of blue graph?", "0.88", "0.88"),           # not a percent question: left alone
+    ("Is it more?", "no", "No"), ("Is it more?", "YES", "Yes"), ("How many?", "1,234", "1234"),
+    ("What does the line show?", "Excellent/Good", "Excellent/Good"), ("When?", "2017", "2017"),
+    ("What percent?", "1", "1"),
+    ("What is the difference in the rise percentage of people?", "0.4", "0.4")])      # a computed value is not a share
+def test_a_chart_answer_is_written_in_the_format_the_prompt_states(question, answer, expected):
+    assert normalise_chart_answer(question, answer) == expected
+
+
+def test_the_chart_prompt_states_the_format_with_examples():
+    assert len(PROMPTS["chart_qa"]) == 1
+    prompt = PROMPTS["chart_qa"][0]
+    assert "0-100 scale" in prompt and "Examples:" in prompt and "{question}" in prompt
+
+
+def _answers(record, task, seeds=range(12)):
+    """{question: answer} of every `task` example the record yields over several draws."""
+    out = {}
+    for seed in seeds:
+        for example in derive(record, random.Random(seed), [task]):
+            parts = example["messages"][0]["content"]
+            text = parts if isinstance(parts, str) else " ".join(p.get("text", "") for p in parts if isinstance(p, dict))
+            out[text.split("\n")[-1]] = example["messages"][-1]["content"]
+    return out
+
+
+def test_computed_chart_questions_are_correct_by_construction_and_skip_estimated_charts():
+    answers = _answers(_chart_record(), "chart_compute")                      # Jan 10, Feb 14.5, Mar 20; a 2nd, estimated chart
+    assert answers["What is the sum of all the values in 'Sales'?"] == "44.5"      # two charts on the page: named by title
+    assert answers["What is the difference between the highest and the lowest value in 'Sales'?"] == "10"
+    assert answers["What is the average of all the values in 'Sales'?"] == "14.83"
+    assert answers["Which category has the lowest value in 'Sales'?"] == "Jan"
+    assert answers["Which category has the second highest value in 'Sales'?"] == "Feb"
+    assert answers["What is the percentage change from Jan to Mar in 'Sales'?"] == "100"
+    assert answers["How much larger is the value for Mar than for Jan in 'Sales'?"] == "10"
+    assert not any("Estimated" in q or "'A'" in q for q in answers)         # the chart with estimated points is not asked about
+    assert all(a == a.strip() and not a.endswith(".0") and "%" not in a for a in answers.values())
+
+
+def test_a_page_with_one_chart_says_this_chart_and_two_series_are_named_and_compared():
+    record = _chart_record()
+    record["figures"] = record["figures"][:1]
+    record["figures"][0]["series"].append({"name": "returns", "points": [{"label": "Jan", "value": 4, "estimated": False},
+                                                                          {"label": "Feb", "value": 20, "estimated": False},
+                                                                          {"label": "Mar", "value": 2, "estimated": False}]})
+    answers = _answers(record, "chart_compute")
+    assert answers["For how many categories is units greater than returns in this chart?"] == "2"      # Jan and Mar
+    assert any(q.endswith("of units in this chart?") for q in answers)         # the question says which series
+    assert any(q.startswith("Which series is higher for") for q in answers)
+    assert answers.get("How much higher is units than returns for Jan in this chart?", "6") == "6"
+
+
+def test_the_computed_questions_use_the_chart_prompt_with_the_format_rule():
+    from train.examples.derive import PROMPTS
+    assert PROMPTS["chart_compute"] == PROMPTS["chart_qa"] and "0-100 scale" in PROMPTS["chart_compute"][0]
+
+
+def test_the_structured_preset_draws_every_task_equally_and_includes_the_chart_tasks():
+    from train.processors.mixture import PRESETS
+    weights = PRESETS["structured"]
+    assert set(weights.values()) == {1} and {"chart_qa", "chart_trend", "chart_compute", "extract_to_schema"} <= set(weights)

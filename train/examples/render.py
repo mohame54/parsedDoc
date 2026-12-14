@@ -16,6 +16,8 @@ from xml.sax.saxutils import escape
 
 import yaml
 
+from .sections import SECTION_LIST_RULE, VISUAL_SECTIONS_RULE
+
 SCHEMA_FORMATS = ["json_schema", "pydantic", "typescript", "sql", "dataclass"]
 NESTED_FORMATS = ["json_schema", "pydantic", "typescript"]   # keep the section -> field nesting
 OUTPUT_FORMATS = ["json", "yaml", "xml", "csv"]
@@ -230,7 +232,8 @@ VISUAL_SCHEMA = {"type": "array", "items": _obj({
 _TYPE_RULE = "Use number types for amounts and quantities, date types for dates and boolean for yes/no."
 SCHEMA_RULES = {
     "json_schema": "Group the fields by section: one top-level property per section, each an object with one "
-                   "property per field, using the field names found on the document in snake_case. Make every "
+                   "property per field, using the field names found on the document in snake_case. "
+                   + SECTION_LIST_RULE + " " + VISUAL_SECTIONS_RULE + " Make every "
                    "field nullable (for example [\"string\", \"null\"]) and use format \"date\" for dates. "
                    "List every key in `required` and set additionalProperties to false on every object. Do not add "
                    "descriptions. " + _TYPE_RULE,

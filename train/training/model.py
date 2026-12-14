@@ -20,8 +20,14 @@ VISION_LORA_TARGETS = (r".*(language_model|vision_tower)\..*\.(q_proj|k_proj|v_p
                        r"|.*multi_modal_projector$")
 
 
-def _cross_entropy_sum(lm_head: nn.Module, states: torch.Tensor, wanted: torch.Tensor) -> torch.Tensor:
-    return torch.nn.functional.cross_entropy(lm_head(states).float(), wanted, reduction="sum")
+END_TOKENS = 4            # the last supervised tokens of every answer (closing brackets and end-of-text) that `end_weight` counts more
+
+
+def _cross_entropy_sum(lm_head: nn.Module, states: torch.Tensor, wanted: torch.Tensor,
+                       weights: torch.Tensor | None = None) -> torch.Tensor:
+    if weights is None:
+        return torch.nn.functional.cross_entropy(lm_head(states).float(), wanted, reduction="sum")
+    return (torch.nn.functional.cross_entropy(lm_head(states).float(), wanted, reduction="none") * weights).sum()
 
 
 def parse_targets(value: Any) -> Any:
@@ -45,6 +51,7 @@ class DeepSeekOCR(nn.Module):
     trains its own weights (not under QLoRA, where it stays frozen).
     """
 
+    end_weight = 1.0                    # > 1: the closing tokens of an answer count more in the chunked loss
     LANG_MODULES = ("model.language_model", "lm_head")
     VISION_MODULES = (
         "model.multi_modal_projector",
@@ -324,7 +331,8 @@ class DeepSeekOCR(nn.Module):
         network up to the last hidden state, keeps the positions that have a label, and applies the output layer
         and the cross-entropy to them `LOSS_CHUNK` at a time under activation checkpointing: a chunk's logits are
         dropped after use and recomputed during backward. The value and the gradients equal the HF loss (the
-        shift, the -100 ignore index and the mean over supervised tokens are the same).
+        shift, the -100 ignore index and the mean over supervised tokens are the same). With `end_weight` > 1 the last
+        `END_TOKENS` supervised tokens of each answer count that many times; the divisor stays the token count.
         """
         labels = kwargs.pop("labels")
         kwargs.pop("logits_to_keep", None)
@@ -334,10 +342,15 @@ class DeepSeekOCR(nn.Module):
         target = labels[:, 1:].to(hidden.device)
         keep = target != -100
         states, wanted = hidden[keep], target[keep]
+        weights = None
+        if self.end_weight != 1.0:       # the last END_TOKENS supervised positions of every row: `}` `]` ... and end-of-text
+            last = (keep.sum(1, keepdim=True) - keep.long().cumsum(1)) < END_TOKENS
+            weights = torch.where(keep & last, float(self.end_weight), 1.0)[keep].to(torch.float32)
         total = hidden.new_zeros((), dtype=torch.float32)
         for start in range(0, states.shape[0], LOSS_CHUNK):
             total = total + checkpoint(_cross_entropy_sum, hf.lm_head, states[start:start + LOSS_CHUNK],
-                                       wanted[start:start + LOSS_CHUNK], use_reentrant=False)
+                                       wanted[start:start + LOSS_CHUNK],
+                                       None if weights is None else weights[start:start + LOSS_CHUNK], use_reentrant=False)
         return SimpleNamespace(loss=total / keep.sum().clamp(min=1), logits=None)
 
     def enable_grad_checkpointing(self) -> int:

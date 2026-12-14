@@ -310,10 +310,29 @@ def _token_f1(a: str, b: str) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
-def value_credit(predicted: str, reference: str) -> float:
+_INTEGER = re.compile(r"[-+]?(?:\d+|\d{1,3}(?:,\d{3})+)")
+_WITH_FRACTION = re.compile(r"[-+]?(?:\d+|\d{1,3}(?:,\d{3})+)\.(\d+)")
+
+
+def integer_written_as_float(predicted: str, reference: str) -> bool:
+    """The reference is a whole number written as one (`390`) and the answer is the same number written with a
+    fraction (`390.0`, `47.00`): the answer has the wrong type, which is a mismatch (it earns the edit similarity of
+    the two texts, not full credit). A fraction of exactly 3 digits (`1.234`) is left alone: it may be a thousands
+    separator. The other direction (`12.50` expected, `12.5` given) is the same number and still agrees."""
+    ref, pred = str(reference).strip(), str(predicted).strip()
+    fraction = _WITH_FRACTION.fullmatch(pred)
+    if not (_INTEGER.fullmatch(ref) and fraction and len(fraction.group(1)) != 3):
+        return False
+    x, y = parse_decimal(pred), parse_decimal(ref)
+    return x is not None and y is not None and x == y
+
+
+def value_credit(predicted: str, reference: str, typed: bool = False) -> float:
     """0..1 for one value. 1 when both mean the same thing: the same text up to case, accents, spacing and
     punctuation, the same number (`7,569,000.00` = `7569000`), the same date (`30/06/2017` = `2017-06-30` =
     `June 30, 2017`), the same time (`7:30pm` = `19:30`), the same yes/no, or both empty (`null` = `` = `N/A`).
+    With `typed` (the evaluation; the RL reward does not use it), an integer written as a float (`390` expected,
+    `390.0` given) is a type mismatch: it earns the edit similarity of the two texts (0.6), not 1.
     Otherwise the character similarity when it is close (>= SOFT_THRESHOLD), or the word overlap when the value has
     several words and enough of them are right; else 0. A read-off error of one character is not a wrong answer,
     a different value is."""
@@ -324,6 +343,8 @@ def value_credit(predicted: str, reference: str) -> float:
         return 1.0 if p_null and r_null else 0.0
     x, y = parse_decimal(predicted), parse_decimal(reference)
     if x is not None and y is not None:                    # before `squash`, which would drop signs and decimal marks
+        if typed and integer_written_as_float(predicted, reference):
+            return edit_similarity(predicted, reference)
         return 1.0 if _numbers_agree(_number_readings(predicted, x), _number_readings(reference, y)) else 0.0
     a, b = squash(predicted), squash(reference)
     if a and a == b:
@@ -370,7 +391,7 @@ def soft_f1(predicted: dict[str, str], reference: dict[str, str]) -> float:
     """F1 over the (path, value) pairs where a value counts by its `value_credit` instead of all or nothing."""
     if not predicted and not reference:
         return 1.0
-    credit = sum(value_credit(value, reference[path]) for path, value in predicted.items() if path in reference)
+    credit = sum(value_credit(value, reference[path], typed=True) for path, value in predicted.items() if path in reference)
     if not credit:
         return 0.0
     precision, recall = credit / len(predicted), credit / len(reference)
@@ -426,7 +447,8 @@ def score_example(prediction: str, reference: str) -> dict[str, Any]:
                     "hallucination": 0.0, "similarity": similarity, "scored_by": "edit_distance", "score": similarity}
         ref_pairs = flatten(ref_json)
         pred_pairs = _match_values(flatten(align(pred_json, ref_json)), ref_pairs) if valid else {}
-        strict = _f1({(k, _strict_key(v)) for k, v in pred_pairs.items()},
+        strict = _f1({(k, "!" + v if integer_written_as_float(v, ref_pairs.get(k, "")) else _strict_key(v))
+                      for k, v in pred_pairs.items()},
                      {(k, _strict_key(v)) for k, v in ref_pairs.items()})
         value_f1 = soft_f1(pred_pairs, ref_pairs)
         path_f1 = _f1(set(pred_pairs), set(ref_pairs))
@@ -437,8 +459,10 @@ def score_example(prediction: str, reference: str) -> dict[str, Any]:
                 "score": round(value_f1, 4)}
     if len(reference.split()) <= SHORT_ANSWER_WORDS:
         strict = normalise(prediction) == normalise(reference)
-        match = strict or value_credit(prediction, reference) == 1.0       # same number / date / time / spelling
-        return {"kind": "short", "exact_match": strict, "score": float(match)}
+        credit = 1.0 if strict else value_credit(prediction, reference, typed=True)     # same number / date / time / spelling
+        if credit < 1.0 and not integer_written_as_float(prediction, reference):
+            credit = 0.0                                                    # short answers are right or wrong ...
+        return {"kind": "short", "exact_match": strict, "score": credit}    # ... except an integer written as a float
     ratio = difflib.SequenceMatcher(None, normalise(prediction), normalise(reference), autojunk=False).ratio()
     return {"kind": "text", "similarity": round(ratio, 4), "score": round(ratio, 4)}
 

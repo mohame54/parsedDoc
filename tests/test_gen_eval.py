@@ -87,7 +87,7 @@ def test_schema_compliance_is_part_of_the_reward():
 
 def test_line_items_are_matched_by_content_not_position():
     ref = json.dumps({"items": [{"d": "tea", "p": 2.5}, {"d": "cake", "p": 4}, {"d": "milk", "p": 1}]})
-    shuffled = json.dumps({"items": [{"d": "milk", "p": 1.0}, {"d": "tea", "p": "2.50"}, {"d": "cake", "p": 4}]})
+    shuffled = json.dumps({"items": [{"d": "milk", "p": 1}, {"d": "tea", "p": "2.50"}, {"d": "cake", "p": 4}]})
     assert score_example(shuffled, ref)["value_f1"] == 1.0
     missing = json.dumps({"items": [{"d": "cake", "p": 4}, {"d": "tea", "p": 2.5}]})
     assert 0.5 < score_example(missing, ref)["value_f1"] < 1.0
@@ -96,11 +96,11 @@ def test_line_items_are_matched_by_content_not_position():
 def test_the_summary_averages_per_task_and_counts_valid_json():
     rows = [{"task": "extract", "kind": "json", "json_valid": True, "path_f1": 1.0, "score": 0.5},
             {"task": "extract", "kind": "json", "json_valid": False, "path_f1": 0.0, "score": 0.0},
-            {"task": "classify", "kind": "short", "exact_match": True, "score": 1.0}]
+            {"task": "field_qa", "kind": "short", "exact_match": True, "score": 1.0}]
     out = summarise(rows)
     assert out["examples"] == 3 and out["per_task"]["extract"] == {"n": 2, "score": 0.25, "json_valid": 0.5,
                                                                     "path_f1": 0.5, "strict_f1": None, "hallucination": None, "kind": "json"}
-    assert out["per_task"]["classify"]["score"] == 1.0 and out["json_valid"] == 0.5
+    assert out["per_task"]["field_qa"]["score"] == 1.0 and out["json_valid"] == 0.5
 
 
 # ---- the generator, with a stand-in model --------------------------------------------------------------
@@ -317,3 +317,87 @@ def test_the_rows_say_whether_the_answer_was_cut_off(tmp_path):
     evaluator.run(wrapper, step=1)
     rows = [json.loads(line) for line in (evaluator.out_dir / "generations_step_0000001.jsonl").read_text().splitlines()]
     assert rows and all(row["cut_off"] is False for row in rows)
+
+
+def test_the_check_can_read_the_cleaned_split(monkeypatch):
+    """`clean=True` reaches the dataset, so a field known to have a wrong reference is not asked about."""
+    import types
+    from train.evaluation import gen_eval
+
+    seen = {}
+
+    class Stub:
+        def __init__(self, root, split, processor, **kw):
+            seen.update(kw)
+
+        def __len__(self):
+            return 0
+
+    monkeypatch.setattr("train.examples.dataset.DocumentDataset", Stub)
+    transform = types.SimpleNamespace(fits=None, tokenizer=None)
+    gen_eval.GenerationEvaluator("root", transform, None, clean=True)
+    assert seen["clean"] is True
+    gen_eval.GenerationEvaluator("root", transform, None)
+    assert seen["clean"] is False
+
+
+def test_an_integer_written_as_a_float_is_a_mismatch_scored_by_edit_distance():
+    from train.evaluation.scoring import integer_written_as_float, value_credit
+    assert value_credit("390.0", "390", typed=True) == pytest.approx(0.6)
+    assert value_credit("47.00", "47", typed=True) == pytest.approx(0.4) and value_credit("390.0", "390") == 1.0   # RL: untyped
+    assert score_example("53.0", "53")["score"] == pytest.approx(0.5)                  # a short answer
+    assert score_example("53", "53")["score"] == 1.0
+    out = score_example('{"a": 53.0, "b": 2}', '{"a": 53, "b": 2}')                    # a JSON value: the other one is right
+    assert out["value_f1"] == pytest.approx(0.75) and out["strict_f1"] == pytest.approx(0.5)
+    # not mismatches: the same number written the other way round, a money amount, a 3-digit fraction (maybe a separator)
+    assert not integer_written_as_float("390", "390.0") and not integer_written_as_float("7569000", "7,569,000.00")
+    assert not integer_written_as_float("1.234", "1234") and not integer_written_as_float("390.5", "390")
+    assert value_credit("12.5", "12.50", typed=True) == 1.0 and value_credit("390", "390.0", typed=True) == 1.0
+
+
+# ---- answers that repeat themselves ------------------------------------------------------------------------------
+
+def _counting_loop(n):
+    return '{"properties": {' + ", ".join(f'"item_{i}": {{"type": ["string", "null"]}}' for i in range(n))
+
+
+def test_a_counting_loop_is_found_and_a_finished_answer_is_not():
+    from train.evaluation.gen_eval import repeats
+    assert repeats(_counting_loop(120))                                      # item_1, item_2, ...: the same block 120 times
+    assert not repeats(_counting_loop(3) + "}}")                              # a short numbered list is fine
+    assert not repeats("")                                                    # nothing to judge
+    names = ["date", "buyer", "total", "iban", "city", "phone", "tax_id", "notes"]
+    assert not repeats("{" + ", ".join(f'"{n}": {{"type": ["string", "null"]}}' for n in names * 2) + "}")   # distinct names
+
+
+def _distinct_text(n):
+    """n characters of text that never repeats a 100-character stretch (a different word every time, letters only)."""
+    words, k = [], 0
+    while sum(len(w) + 1 for w in words) < n:
+        words.append("".join(chr(97 + (k // 26 ** d) % 26) for d in range(4)))
+        k += 1
+    return " ".join(words)[:n]
+
+
+def test_the_stopping_rule_stops_only_the_row_that_loops():
+    from train.evaluation.gen_eval import LoopStop
+
+    class Chars:
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(chr(int(i)) for i in ids)
+
+    start, every, n = 2, 128, 128 * 30
+    looping, fine = _counting_loop(400)[:n], _distinct_text(n + 10)[:n]
+    ids = torch.tensor([[1, 1] + [ord(c) for c in looping], [1, 1] + [ord(c) for c in fine]])
+    rule = LoopStop(Chars(), start, every=every)
+    assert rule(ids[:, :start + n], None).tolist() == [True, False]            # only the looping row is stopped
+    assert rule(ids[:, :start + n - 1], None).tolist() == [False, False]       # it looks only every 128 new tokens
+
+
+def test_the_summary_counts_cut_off_and_looped_answers(tmp_path):
+    from train.evaluation.gen_eval import GenerationEvaluator
+    evaluator = _evaluator(tmp_path)
+    summary = evaluator.run(FakeWrapper(), step=3)
+    assert summary["cut_off"] == 0.0 and summary["looped"] == 0.0              # the stand-in model always ends its answer
+    rows = [json.loads(l) for l in (tmp_path / "gen" / "generations_step_0000003.jsonl").read_text().splitlines()]
+    assert all(r["cut_off"] is False and r["looped"] is False for r in rows)

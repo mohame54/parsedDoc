@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from decimal import Decimal
@@ -28,6 +29,7 @@ from .render import _JSON_TYPE, typed_value
 
 MIN_PAGE_CHARS = 30          # a record whose page text is shorter has none worth comparing the answer with
 FIELD_POLICIES = ("drop-field", "drop-record", "warn")
+_EMAIL_NAME = re.compile(r"e[-_ ]?mail|courriel|[eé]lectronique", re.IGNORECASE)
 
 
 def _is_english(language: Any) -> bool:
@@ -43,7 +45,10 @@ def field_problems(record: dict) -> dict[int, tuple[str, str]]:
       number_misread    the text is a number written the other way, and `typed_value` reads another value
                         (`12,5` -> 125.0, `1.234,50` -> 1.2345)
       number_ambiguous  `12,345` / `12.345` in a document that is not English: 12345 or 12.345, the label guesses
-      impossible_date   a date whose year cannot be (`21321121` reads as 2132): a mistyped label"""
+      impossible_date   a date whose year cannot be (`21321121` reads as 2132): a mistyped label
+      no_content        a text value with no letter or digit (`"`, `-`): a stray mark, not something a question can ask for
+      wrong_kind        a field named e-mail whose value has no `@` (`Colin`, an address, a phone number): the value
+                        belongs to another field, so "what is the e-mail?" would teach a wrong answer"""
     out: dict[int, tuple[str, str]] = {}
     for index, field in enumerate(record.get("fields") or []):
         if field.get("status") != "extracted":
@@ -52,7 +57,11 @@ def field_problems(record: dict) -> dict[int, tuple[str, str]]:
         declared = _JSON_TYPE.get(field.get("data_type"), "string")
         text = str(field.get("normalized_value") or field.get("raw_value") or "").strip()
         year = next((y for y, _, _ in parse_dates(text)[:1]), None) if kind == "string" else None
-        if year is not None and not YEAR_RANGE[0] <= year <= YEAR_RANGE[1]:
+        if kind == "string" and text and not any(c.isalnum() for c in text):
+            out[index] = ("no_content", f"{field.get('name')}: {text!r} has no letter or digit")
+        elif kind == "string" and text and _EMAIL_NAME.search(str(field.get("name") or "")) and "@" not in text:
+            out[index] = ("wrong_kind", f"{field.get('name')}: {text!r} is not an e-mail address")
+        elif year is not None and not YEAR_RANGE[0] <= year <= YEAR_RANGE[1]:
             out[index] = ("impossible_date", f"{field.get('name')}: {text!r} reads as year {year}")
         elif declared in ("number", "boolean") and kind == "string" and text:
             out[index] = ("type_fallback", f"{field.get('name')}: declared {declared}, label is the text {text!r}")

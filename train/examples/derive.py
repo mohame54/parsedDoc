@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from typing import Callable
 
 from .describe import Describer
+from .sections import FIELD_NAME_RULE, SECTION_LIST_RULE, canonical_fields
+from labeller.schemas import CHART_TYPES  # noqa: E402
 from labeller.validate import trend_of  # noqa: E402
 from .visual_attributes import drop_surplus_absent, visual_attributes  # noqa: E402
 from .render import (EXTRACT_SCHEMA, FIGURES_SCHEMA, FORMAT_LABEL, OUTPUT_RULES, SCHEMA_RULES, VISUAL_SCHEMA, VISUAL_TYPES,
@@ -32,14 +35,8 @@ PROMPTS: dict[str, list[str]] = {
     "extract": [
         "Extract the structured data from this document as a JSON object that conforms to the JSON Schema below. "
         "Group the filled fields by section and leave out fields that are missing or unreadable. "
+        + SECTION_LIST_RULE + " " + FIELD_NAME_RULE + " "
         "Return only the JSON object.\n\nJSON Schema:\n{schema}",
-    ],
-    "classify": [
-        "Which kind of document is this? Reply with one label.",
-        "Give the document category.",
-        "What type of document is this? Answer with a short snake_case label.",
-        "Classify this document.",
-        "Identify the document type.",
     ],
     "field_qa": [
         "Read the {field} from this document.",
@@ -80,10 +77,16 @@ PROMPTS.update({
         "List every chart, diagram, figure and formula in this document as a JSON array that conforms to the JSON "
         "Schema below. Include each series and its points. Return only the JSON array.\n\nJSON Schema:\n{schema}",
     ],
+    # One canonical wording: the answer format is stated with examples, so the model does not guess whether a percentage
+    # is `57`, `57%` or `0.57`. `normalise_chart_answer` writes the labels in exactly this format.
     "chart_qa": [
-        "{question}",
-        "Answer from the chart: {question}",
-        "Look at the chart and answer briefly. {question}",
+        "Answer from the chart with the answer only, no explanation. Format: a number is written in digits only, with "
+        "no % sign, units, thousands separator or trailing zeros; percentages are on the 0-100 scale (57, not 0.57 or "
+        "57%); sums, averages and ratios are rounded to 2 decimals; yes/no questions are answered Yes or No; any other "
+        "answer is the exact text as printed in the chart.\n"
+        "Examples: \"What percent say X?\" -> 57; \"What is the ratio of A to B?\" -> 1.63; "
+        "\"Is A greater than B?\" -> No; \"Which year is the highest?\" -> 2017; "
+        "\"What is the colour of the top line?\" -> Green.\n\n{question}",
     ],
     "chart_trend": [
         "{question}",
@@ -115,7 +118,10 @@ PROMPTS.update({
         "Give me the form's contents as {format}.",
         "Transcribe the document's data into {format}.",
     ],
+    "chart_compute": None,   # set below: the same wording as chart_qa
 })
+
+PROMPTS["chart_compute"] = list(PROMPTS["chart_qa"])      # a computed answer is written in the same format
 
 # Training targets follow what structured-output serving supports: JSON Schema in, JSON out. The other
 # renderers (Pydantic, TypeScript, SQL, dataclass, YAML, XML, CSV) stay in train/examples/render.py but are not drawn.
@@ -203,7 +209,7 @@ def _fmt(value: float) -> str:
 def _extract(record: dict, rng: random.Random) -> list[tuple[dict, str, list[int]]]:
     target = {
         "document_type": record["document_type"],
-        "fields": _grouped(record["fields"]),
+        "fields": _grouped(canonical_fields(record["fields"])),
         "tables": [_table_target(t) for t in record.get("tables") or []],
         "figures": [_figure_target(f) for f in record.get("figures") or []],
         "visual_elements": [_element_target(e) for e in record.get("visual_elements") or []],
@@ -212,10 +218,6 @@ def _extract(record: dict, rng: random.Random) -> list[tuple[dict, str, list[int
     }
     args = {"schema": _schema_text(EXTRACT_SCHEMA, rng)}
     return [(args, json.dumps(target, ensure_ascii=False), list(range(len(record["images"]))))]
-
-
-def _classify(record: dict, rng: random.Random):
-    return [({}, record["document_type"], list(range(len(record["images"]))))] if record.get("document_type") else []
 
 
 def _field_qa(record: dict, rng: random.Random):
@@ -272,7 +274,7 @@ def _visual(record: dict, rng: random.Random):
 
 
 def _propose_schema(record: dict, rng: random.Random):
-    fields = list(record["fields"]) + (visual_attributes(record) if record.get("_visual", True) else [])
+    fields = canonical_fields(record["fields"]) + (visual_attributes(record) if record.get("_visual", True) else [])
     if not fields:
         return []
     fmt = rng.choice(STRUCTURED_SCHEMA_FORMATS)
@@ -324,11 +326,33 @@ def _figure(record: dict, rng: random.Random):
     return [(args, answer, list(range(len(record["images"]))))]
 
 
+_PERCENT_QUESTION = re.compile(r"percent|%", re.IGNORECASE)
+_NOT_A_SHARE = re.compile(r"ratio|difference|how many times|\btimes\b|average|sum of|total", re.IGNORECASE)   # a computed value, not a share
+_PLAIN_NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+
+def normalise_chart_answer(question: str, answer: str) -> str:
+    """The ChartQA answer written in the one format the `chart_qa` prompt states, so the label follows the rule the
+    model is given: digits only (no %, units or trailing zeros), a percentage on the 0-100 scale (`0.57` -> `57` when
+    the question asks for a percent), other decimals rounded to 2 places, `Yes` / `No`, any other text as it is."""
+    text = str(answer).strip()
+    if text.lower() in ("yes", "no"):
+        return text.capitalize()
+    plain = text.rstrip("%").strip().replace(",", "") if re.fullmatch(r"[-+]?[\d.,]+\s*%?", text) else text
+    if not _PLAIN_NUMBER.fullmatch(plain):
+        return text
+    value = float(plain)
+    if _PERCENT_QUESTION.search(question) and not _NOT_A_SHARE.search(question) and 0 < abs(value) <= 1 and "." in plain:
+        value *= 100
+    return f"{value:.2f}".rstrip("0").rstrip(".")      # 2 decimals at most, no trailing zeros: 20.5, 1.63, 390
+
+
 def _chart_qa(record: dict, rng: random.Random):
-    """ChartQA's own question-answer pairs about the image: the answer is the annotated one."""
+    """ChartQA's own question-answer pairs about the image: the annotated answer, written in the format the prompt states."""
     pairs = [q for q in record.get("qa") or [] if q.get("question") and q.get("answers")]
     rng.shuffle(pairs)
-    return [({"question": q["question"]}, q["answers"][0], list(range(len(record["images"]))))
+    return [({"question": q["question"]}, normalise_chart_answer(q["question"], q["answers"][0]),
+             list(range(len(record["images"]))))
             for q in pairs[:_MAX_QA_PER_DOC]]
 
 
@@ -355,6 +379,88 @@ def _chart_trend(record: dict, rng: random.Random):
                      _fmt(float(pick["value"])), list(range(len(record["images"])))))
     rng.shuffle(out)
     return out[:_MAX_CHART_QUESTIONS]
+
+
+_MAX_CHART_COMPUTE = 4
+
+
+def _num(value: float) -> str:
+    """A computed answer in the format the chart prompt states: at most 2 decimals, no trailing zeros (`1.63`, `20.5`, `390`)."""
+    return f"{round(value, 2):.2f}".rstrip("0").rstrip(".") or "0"
+
+
+def _chart_series(figure: dict) -> list[tuple[str, dict[str, float]]]:
+    """(name, {label: value}) of every series of a chart that has two or more points, all read exactly (no estimate),
+    all numbers, labels distinct. Empty when the chart cannot be asked about safely."""
+    out = []
+    for index, series in enumerate(figure.get("series") or []):
+        points = series.get("points") or []
+        labels = [str(p.get("label", "")) for p in points]
+        try:
+            values = [float(p["value"]) for p in points]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if len(points) >= 2 and not any(p.get("estimated") for p in points) and len(set(labels)) == len(labels) \
+                and all(labels) and all(v == v and abs(v) != float("inf") for v in values):
+            out.append((str(series.get("name") or f"series {index + 1}"), dict(zip(labels, values))))
+    return out
+
+
+def _chart_compute(record: dict, rng: random.Random):
+    """Questions that need a calculation over the chart's values: sums, differences, ratios, averages, counts, ranks,
+    percentage changes, and comparisons between two series. Every answer is computed from the labelled values, so it is
+    correct by construction (ChartQA's own answers are not always in one format). Written as the prompt states."""
+    out = []
+    pages = list(range(len(record["images"])))
+    for figure in record.get("figures") or []:
+        if figure.get("figure_type") not in CHART_TYPES:
+            continue
+        series = _chart_series(figure)
+        if not series:
+            continue
+        several = sum(1 for f in record["figures"] if f.get("figure_type") in CHART_TYPES) > 1
+        where = f"'{figure['title']}'" if several and figure.get("title") else "this chart"   # a page with one chart: no title
+        name, data = series[0]
+        tail = f" in {where}" if len(series) == 1 else f" of {name} in {where}"            # two series: say which one
+        labels, values = list(data), list(data.values())
+        a, b = rng.sample(labels, 2)
+        high, low = (a, b) if data[a] >= data[b] else (b, a)
+        threshold = rng.choice(values)
+        ranked = sorted(values, reverse=True)
+        qa = [
+            (f"What is the sum of all the values{tail}?", _num(sum(values))),
+            (f"What is the sum of the values for {a} and {b}{tail}?", _num(data[a] + data[b])),
+            (f"What is the difference between the highest and the lowest value{tail}?", _num(max(values) - min(values))),
+            (f"How much larger is the value for {high} than for {low}{tail}?", _num(data[high] - data[low])),
+            (f"What is the average of all the values{tail}?", _num(sum(values) / len(values))),
+            (f"How many categories have a value above {_num(threshold)}{tail}?", str(sum(v > threshold for v in values))),
+        ]
+        if data[b] != 0:
+            qa.append((f"What is the ratio of the value for {a} to the value for {b}{tail}?", _num(data[a] / data[b])))
+        if values.count(min(values)) == 1:
+            qa.append((f"Which category has the lowest value{tail}?", labels[values.index(min(values))]))
+        if len(values) >= 3 and ranked[1] != ranked[0] and ranked[1] != ranked[2]:
+            qa.append((f"Which category has the second highest value{tail}?", labels[values.index(ranked[1])]))
+        if values[0] != 0:
+            qa.append((f"What is the percentage change from {labels[0]} to {labels[-1]}{tail}?",
+                       _num((values[-1] - values[0]) / abs(values[0]) * 100)))
+        if len(series) >= 2:                                    # two lines or bar groups: compare them
+            (name2, data2) = series[1]
+            shared = [label for label in data if label in data2]
+            if shared:
+                label = rng.choice(shared)
+                top, bottom = ((name, name2) if data[label] >= data2[label] else (name2, name))
+                gap = abs(data[label] - data2[label])
+                qa.append((f"What is the sum of {name} and {name2} for {label} in {where}?", _num(data[label] + data2[label])))
+                qa.append((f"How much higher is {top} than {bottom} for {label} in {where}?", _num(gap)))
+                if data[label] != data2[label]:
+                    qa.append((f"Which series is higher for {label} in {where}, {name} or {name2}?", top))
+                if len(shared) >= 2:
+                    qa.append((f"For how many categories is {name} greater than {name2} in {where}?",
+                               str(sum(data[x] > data2[x] for x in shared))))
+        out += [({"question": question}, answer, pages) for question, answer in qa]
+    rng.shuffle(out)
+    return out[:_MAX_CHART_COMPUTE]
 
 
 _MAX_CHECKBOX_QUESTIONS = 3
@@ -427,10 +533,10 @@ def _table_qa(record: dict, rng: random.Random):
 
 
 TASKS: dict[str, Callable] = {
-    "ocr": _ocr, "extract": _extract, "classify": _classify, "field_qa": _field_qa,
+    "ocr": _ocr, "extract": _extract, "field_qa": _field_qa,
     "schema": _schema, "key_value": _key_value, "table": _table, "visual": _visual,
     "propose_schema": _propose_schema, "extract_to_schema": _extract_to_schema, "extract_format": _extract_format,
-    "figure": _figure, "chart_qa": _chart_qa, "chart_trend": _chart_trend,
+    "figure": _figure, "chart_qa": _chart_qa, "chart_trend": _chart_trend, "chart_compute": _chart_compute,
     "checkbox_qa": _checkbox_qa, "table_qa": _table_qa,
 }
 _NEEDS_DESCRIBER = {"extract_to_schema"}

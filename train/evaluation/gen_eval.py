@@ -18,12 +18,12 @@ During training the same check runs before the first step (the base model) and a
 How an answer is scored (chosen from the reference, so every task is covered):
   * JSON answers (extract, schema, tables, figures, ...): `json_valid` (does it parse), and the F1 of the (path, value)
     pairs against the reference. A value counts fully when it means the same: equal up to case, accents, spacing and
-    punctuation, or the same number (`$7,569,000.00` = `7569000`), date (`30/06/2017` = `2017-06-30`), time
+    punctuation, or the same number (`12.50` = `12.5`; but an integer written as a float, `390.0` for `390`, is a type mismatch and earns only the edit similarity of the two texts), date (`30/06/2017` = `2017-06-30`), time
     (`7:30pm` = `19:30`), yes/no, or both empty (`null` = `N/A`, a key left out where the reference is null). It
     counts partly when it is at least 85% similar (a one-character slip) or shares at least half of its words; `strict_f1` is the all-or-nothing
     version, `path_f1` ignores the values (right structure, wrong values still count). Lists of records are
     matched by their `name` / `id` and not by position, so a different order is not an error.
-  * short answers (classify, a field's value, a chart question): match after case, spacing and punctuation are removed.
+  * short answers (a field's value, a chart question): match after case, spacing and punctuation are removed.
   * long text (OCR): character similarity (difflib ratio) of the normalised text.
 The score of every example is between 0 and 1; the summary gives the mean per task and overall. Every generated answer
 is written to `generations_step_N.jsonl` so you can read them.
@@ -33,12 +33,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
 import torch
+from transformers import StoppingCriteria, StoppingCriteriaList
 
 from corpus.progress import Progress
 
@@ -46,6 +48,34 @@ from .scoring import rotation_correct, score_example, summarise
 
 log = logging.getLogger("train.gen")
 
+
+
+LOOP_WINDOW, LOOP_TIMES, LOOP_TAIL = 100, 8, 3000     # tuned on the saved answers: all 7 counting loops, no finished answer
+
+
+def repeats(text: str) -> bool:
+    """Is the answer stuck in a loop? Digits are masked (`item_37`, `item_38` are the same), then the last 100 characters
+    must occur 8 times in the last 3000: a schema or a list that keeps writing the same block. Tuned on 395 saved answers
+    and their references: it flags every real loop and no answer that finished and no reference."""
+    tail = re.sub(r"\s+", " ", re.sub(r"\d+", "#", text))[-LOOP_TAIL:]
+    return len(tail) >= 2 * LOOP_WINDOW and tail.count(tail[-LOOP_WINDOW:]) >= LOOP_TIMES
+
+
+class LoopStop(StoppingCriteria):
+    """Stops a row of the batch once its answer repeats itself (`repeats`), checked every `every` new tokens, so a loop
+    does not run to the token budget. The other rows go on."""
+
+    def __init__(self, tokenizer, start: int, every: int = 128):
+        self.tokenizer, self.start, self.every = tokenizer, start, every
+
+    def __call__(self, input_ids, scores, **kwargs):
+        done = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+        new = input_ids.shape[1] - self.start
+        if new > 0 and new % self.every == 0:
+            for row in range(input_ids.shape[0]):
+                text = self.tokenizer.decode(input_ids[row, self.start:], skip_special_tokens=True)
+                done[row] = repeats(text)
+        return done
 
 
 def source_of(example_id: str) -> str:
@@ -70,8 +100,11 @@ class GenerationEvaluator:
                  split: str = "val", samples_per_task: int = 2, max_new_tokens: int = 2048, batch_size: int = 4,
                  max_documents: int | None = None, precision: str = "auto", out_dir: str | Path | None = None,
                  draws_per_document: int = 6, preset: str = "structured",
-                 exclude_languages: list[str] | None = None, degrade: str | None = None, by_source: bool = False):
-        """by_source: take `samples_per_task` examples per (task, source) instead of per task, so that every dataset (SO-Bench
+                 exclude_languages: list[str] | None = None, degrade: str | None = None, by_source: bool = False,
+                 clean: bool = False):
+        """clean: read `{split}.clean.jsonl` (train/examples/clean.py), the file SFT trains and validates on, so a field
+        whose reference is known to be wrong is not asked about.
+        by_source: take `samples_per_task` examples per (task, source) instead of per task, so that every dataset (SO-Bench
         included) is in the check and not only the first ones in the file.
         degrade: None for the plain check; "clean" or a `real` scenario to put every page through it, with schema
         extractions in the extended format so that the page rotation is asked."""
@@ -85,7 +118,7 @@ class GenerationEvaluator:
                                   samples_per_document=draws_per_document, max_documents=max_documents,
                                   fits=transform.fits, exclude_languages=exclude_languages,
                                   augment="off" if degrade in (None, "clean") else f"real:{degrade}",
-                                  augment_p=1.0 if degrade else 0.0, extended_p=1.0 if degrade else 0.0)
+                                  augment_p=1.0 if degrade else 0.0, extended_p=1.0 if degrade else 0.0, clean=clean)
         taken: dict[Any, int] = defaultdict(int)
         self.skipped_long = 0
         self.items: list[dict] = []
@@ -112,7 +145,7 @@ class GenerationEvaluator:
         self = cls.__new__(cls)
         self.transform, self.adapter, self.items = transform, adapter, items
         self.max_new_tokens, self.batch_size, self.precision = max_new_tokens, batch_size, precision
-        self.out_dir, self.skipped_long, self.cut_off = None, 0, []
+        self.out_dir, self.skipped_long, self.cut_off, self.looped = None, 0, [], []
         return self
 
     # -- one batch -------------------------------------------------------------------------------
@@ -137,7 +170,8 @@ class GenerationEvaluator:
     @torch.no_grad()
     def generate(self, model, items: list[dict], budget: int | None = None) -> list[str]:
         """One answer per item. `budget` fixes the number of new tokens; by default it follows the reference's
-        length. `self.cut_off` says for every answer whether it stopped without an end-of-text token."""
+        length. `self.cut_off` says for every answer whether it stopped without an end-of-text token, and
+        `self.looped` whether it was stuck repeating itself (it is stopped early, `LoopStop`)."""
         from ..training import distributed as dd
         from ..processors.base import to_device
         from ..processors.deepseekOcr import EOS_ID
@@ -149,6 +183,7 @@ class GenerationEvaluator:
         model.eval()
         answers: list[str] = []
         self.cut_off: list[bool] = []
+        self.looped: list[bool] = []
         try:
             bar = Progress(total=len(items), desc="generating", unit="example", disable=not dd.is_main())
             for start in range(0, len(items), self.batch_size):
@@ -156,11 +191,15 @@ class GenerationEvaluator:
                 kwargs = to_device(kwargs, device)
                 with dd.autocast(device, amp_dtype):
                     out = inner.base.generate(**kwargs, max_new_tokens=budget or needed, do_sample=False, use_cache=True,
-                                              eos_token_id=EOS_ID, pad_token_id=self.transform._pad_token_id())
+                                              eos_token_id=EOS_ID, pad_token_id=self.transform._pad_token_id(),
+                                              stopping_criteria=StoppingCriteriaList(
+                                                  [LoopStop(self.transform.tokenizer, width)]))
                 for row in out[:, width:].tolist():
-                    self.cut_off.append(EOS_ID not in row)
-                    row = row[:row.index(EOS_ID)] if EOS_ID in row else row   # up to the end-of-text token
+                    finished = EOS_ID in row
+                    self.cut_off.append(not finished)
+                    row = row[:row.index(EOS_ID)] if finished else row         # up to the end-of-text token
                     answers.append(self.transform.tokenizer.decode(row, skip_special_tokens=True))
+                    self.looped.append(not finished and repeats(answers[-1]))
                 bar.update(len(answers) - bar.n)
             bar.close()
         finally:
@@ -178,8 +217,9 @@ class GenerationEvaluator:
         share = self.items[dd.rank()::dd.world_size()]
         answers = self.generate(model, share) if share else []
         rows = []
-        for item, answer, cut in zip(share, answers, self.cut_off):
-            rows.append({"id": item["id"], "task": item["task"], "reference": item["label"], "prediction": answer, "cut_off": cut, "source": source_of(item["id"]),
+        for item, answer, cut, loop in zip(share, answers, self.cut_off, self.looped):
+            rows.append({"id": item["id"], "task": item["task"], "reference": item["label"], "prediction": answer, "cut_off": cut,
+                         "looped": loop, "source": source_of(item["id"]),
                          "prompt": item["prompt"], "images": item.get("image_paths", []),
                          "rotation": rotation_correct(answer, item["label"]),
                          **{k: v for k, v in score_example(answer, item["label"]).items() if k != "_answer"}})
@@ -188,6 +228,8 @@ class GenerationEvaluator:
             torch_dist.all_gather_object(gathered, rows)
             rows = [row for part in gathered for row in part]
         summary = summarise(rows)
+        summary["cut_off"] = round(sum(bool(r.get("cut_off")) for r in rows) / max(1, len(rows)), 4)     # no end-of-text token
+        summary["looped"] = round(sum(bool(r.get("looped")) for r in rows) / max(1, len(rows)), 4)       # repeating itself
         summary["per_source"] = {name: {"n": len(part), "score": sub["score"], "json_valid": sub["json_valid"]}
                                  for name, part in sorted(by_source_rows(rows).items()) for sub in [summarise(part)]}
         if dd.is_main():
@@ -275,7 +317,7 @@ def main(argv: list[str] | None = None) -> None:
         samples_per_task=known.samples_per_task, max_new_tokens=known.max_new_tokens,
         batch_size=known.gen_batch_size, preset=args.preset, max_documents=args.val_max_documents, precision=args.precision,
         exclude_languages=args.exclude_languages,
-        degrade=known.degrade, by_source=known.by_source,
+        degrade=known.degrade, by_source=known.by_source, clean=args.clean_data,
         out_dir=Path(args.out_dir) / (("generations_base" if known.no_adapter else "generations")
                                       + (f"_{known.degrade}" if known.degrade else "")))
     summary = evaluator.run(model, step)

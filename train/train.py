@@ -68,6 +68,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--chunked-loss", action=argparse.BooleanOptionalAction, default=True,
                    help="compute the loss over the supervised positions only, in chunks, without the full logits "
                         "(a lot less memory on long batches; the same loss)")
+    p.add_argument("--end-weight", type=float, default=1.0,
+                   help="count the last 4 tokens of every answer (the closing brackets and end-of-text) this many times in "
+                        "the loss, so the model learns to close its JSON and stop (1 = off; needs --chunked-loss)")
     p.add_argument("--eval", action=argparse.BooleanOptionalAction, default=True,
                    help="validate on val.jsonl: before training, every --eval-every steps and at the end of each "
                         "epoch (the val/loss curve in TensorBoard)")
@@ -296,7 +299,7 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
                 preset=args.preset,
                 max_new_tokens=args.gen_max_new_tokens, batch_size=args.gen_batch_size,
                 max_documents=args.val_max_documents, precision=args.precision, out_dir=Path(args.out_dir) / "generations",
-                exclude_languages=args.exclude_languages)
+                exclude_languages=args.exclude_languages, clean=args.clean_data)
 
         log.info("loading the model %s (the first run downloads its weights)", args.model_id)
         load_dtype = weights_dtype(args, dtype)
@@ -310,6 +313,9 @@ def main(argv: list[str] | None = None) -> dict[str, int] | None:
             dtype=load_dtype, quantization=args.quant, **extra,
         )
         model.chunked_loss = args.chunked_loss
+        if args.end_weight != 1.0 and not args.chunked_loss:
+            raise SystemExit("--end-weight needs the chunked loss (--chunked-loss): the HF loss cannot weight tokens")
+        model.end_weight = args.end_weight
         if args.lora:
             kwargs = {} if args.lora_targets is None else {"target_modules": _targets(args.lora_targets)}
             if args.init_from:
